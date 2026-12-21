@@ -1,4 +1,5 @@
 import json, logging, pendulum, time, subprocess
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import timedelta, datetime
 from typing import Dict, List
@@ -62,10 +63,10 @@ def load_refresh_flags_task():
     return result
 
 @task(retries=retry_count, retry_delay=timedelta(seconds=retry_delay_seconds))
-def get_metadata_task(table_config: Dict, data_interval_end):
+def get_metadata_task(table_config: Dict, data_interval_end=None):
     """
     Postgres table_meta에서 메타정보를 조회하고, months_ago 기반으로 병합 대상 월의
-    시작일/종료일 및 날짜 목록을 계산하여 반환한다.
+    시작일/종료일을 계산하여 반환한다.
 
     daily와의 차이점:
         - days_ago 대신 months_ago를 사용한다.
@@ -81,7 +82,7 @@ def get_metadata_task(table_config: Dict, data_interval_end):
     """
     table_id = table_config['table_id']
 
-    query = f"""select db, table_name, save_path, partitions, domain
+    query = f"""select db_name, table_name, save_path, partitions, domain
     from table_meta where table_id = {table_id}"""
 
     results = postgres_query(pg_conn_id, query, fetch_result=True)
@@ -150,7 +151,7 @@ def impala_health_check_task(metadata, refresh_flags):
         if result_df is None:
             failed_clusters[cluster] = "impala 연결 실패"
         elif result_df.empty:
-            failed_clusters[cluster] = "{db_name}.{table_name}_t 테이블 없음"
+            failed_clusters[cluster] = f"{db_name}.{table_name}_t 테이블 없음"
         else:
             passed_clusters.append(cluster)
 
@@ -181,7 +182,7 @@ def log_before_count_task(metadata):
         where {part1_column} between '{start_date}' and '{end_date}'
         group by {part1_column}
     """
-    result_df = impala_query(count_query, base_cluster, True)
+    result_df = impala_query(count_query, base_impala_cluster, True)
 
     # None: Impala 연결 실패 또는 쿼리 실행 오류
     if result_df is None:
@@ -215,7 +216,7 @@ def log_before_count_task(metadata):
             f"merge_log before_count 기록 실패 (table_id={table_id}, {start_date} ~ {end_date}): {e}"
         )
 
-    log.info(f"merge_log before_count 기록 완료 | table_id: {table_id} | {start_date} ~ {end_date} | {len(valid_rows)}일")
+    log.info(f"merge_log before_count 기록 완료 | table_id: {table_id} | {start_date} ~ {end_date} | {len(value_list)}일")
 
 
 @task(retries=retry_count, retry_delay=timedelta(seconds=retry_delay_seconds))
@@ -223,12 +224,12 @@ def livy_task(metadata):
     table_name = metadata['table_name']
     sort_columns = metadata.get('sort_columns')
     job_execution_time = pendulum.now('Asia/Seoul').strftime('%Y%m%d_%H%M%S')
-    batch_name = f"Small-file-merge-daily-{table_name}_{job_execution_time}"
+    batch_name = f"Small-file-merge-monthly-{table_name}_{job_execution_time}"
     spark_args = [
         "--save-path", metadata['save_path'],
         "--temp-path", metadata['temp_path'],
-        "--start-date", metadata['target_date'],
-        "--end-date", metadata['target_date'],
+        "--start-date", metadata['start_date'],
+        "--end-date", metadata['end_date'],
         "--partition-cols", ','.join(metadata['partition_cols']),
         "--compression", metadata['compression']
     ]
@@ -240,8 +241,8 @@ def livy_task(metadata):
 
     livy_status = create_livy_batch(
         name=batch_name,
-        file="hdfs://path1/impala/merge/script/merge.py",
-        cluster="livy_cluster",
+        file=merge_pyspark_script,
+        cluster=livy_cluster,
         args=spark_args,
         driver_memory='10G',
         driver_cores=4,
@@ -263,7 +264,7 @@ def livy_task(metadata):
     # Livy 서버에 배치가 등록되기까지 약간의 지연이 있어 대기 후 조회
     time.sleep(5)
     try:
-        (livy_batch_id, livy_state) = get_livy_batch_id_by_name(batch_name, "livy_cluster")
+        (livy_batch_id, livy_state) = get_livy_batch_id_by_name(batch_name, livy_cluster)
     except Exception as e:
         raise AirflowFailException(f"Livy API 오류로 batch ID 조회 실패: {batch_name}: {e}")
 
@@ -274,7 +275,7 @@ def livy_task(metadata):
     log.info(f"livy batch id: {livy_batch_id}, initial state: {livy_state}")
 
     # get_livy_batch_by_id는 API 오류 시 None을 반환한다.
-    livy_batch_obj = get_livy_batch_by_id(livy_batch_id, "livy_cluster")
+    livy_batch_obj = get_livy_batch_by_id(livy_batch_id, livy_cluster)
     if livy_batch_obj is None:
         raise AirflowFailException(f"Livy batch 객체 조회 실패 (id={livy_batch_id})")
 
@@ -334,23 +335,30 @@ def compare_file_stats_task(metadata):
     for date_val in target_dates:
         before = before_stats.get(date_val)
         after = after_stats.get(date_val)
+        if not after:
+            log.warning(f"{part1_column}={date_val}: after 통계 없음, 비교에서 제외")
+            continue
         total_before_cnt += before["file_cnt"]
         total_after_cnt += after["file_cnt"]
         total_before_size += before["size_bytes"]
         total_after_size += after["size_bytes"]
         lines.append(
-            f"{part1_column}={target_date} | {before['file_cnt']:,} | {after['file_cnt']:,} | {size_format(before['size_bytes'])} | {size_format(after['size_bytes'])}"
+            f"{part1_column}={date_val} | {before['file_cnt']:,} | {after['file_cnt']:,} | {size_format(before['size_bytes'])} | {size_format(after['size_bytes'])}"
         )
     
+    if total_before_cnt == 0 or total_before_size == 0:
+        log.warning(f"파일 통계가 없어 비교를 건너뜁니다: {metadata['db_name']}.{metadata['table_name']}")
+        return
+
     cnt_rate = (1 - total_after_cnt / total_before_cnt) * 100
     size_rate = (1 - total_after_size / total_before_size) * 100
 
     lines += [
-        f"TOTAL | {total_before_cnt:,} | {total_after_cnt:,} | {size_format(total_before_size) | {size_format(total_after_size)}}",
+        f"TOTAL | {total_before_cnt:,} | {total_after_cnt:,} | {size_format(total_before_size)} | {size_format(total_after_size)}",
         f"파일 감소율: {cnt_rate:.1f}% | 사이즈 감소율: {size_rate:.1f}%",
     ]
         
-    log.info("\n".join(lines)
+    log.info("\n".join(lines))
 
 
 @task(retries=retry_count, retry_delay=timedelta(seconds=retry_delay_seconds))
@@ -400,7 +408,7 @@ def swap_refresh_task(cluster_list, metadata, target_date, partitions):
     db_name = metadata['db_name']
     table_id = metadata['table_id']
     table_name = metadata['table_name']
-    part1_column = partition_cols[0]
+    part1_column = metadata['partition_cols'][0]
 
     if not partitions:
         raise AirflowFailException(
@@ -461,7 +469,7 @@ def swap_refresh_task(cluster_list, metadata, target_date, partitions):
         failed_partitions = []
         max_retries = 3
 
-        for partition_dict in partition_list:
+        for partition_dict in partitions:
             spec_items = [f"{key}='{value}'" for key, value in partition_dict.items()]
             partition_spec = ",".join(spec_items)
             params={"dbName": db_name, "tableName": f'{table_name}_t', "partitionName": partition_spec}
@@ -518,19 +526,19 @@ def swap_refresh_task(cluster_list, metadata, target_date, partitions):
     # 1단계: API로 병렬 Refresh
     try:
         with ThreadPoolExecutor(max_workers=len(cluster_list)) as executor:
-        future_map = {
-            executor.submit(_refresh_partition, cluster, *prepared[cluster]): cluster for cluster in cluster_list
+            future_map = {
+                executor.submit(_refresh_partition, cluster, *prepared[cluster]): cluster for cluster in cluster_list
             }
-        for future in as_completed(future_map):
-            cluster = future_map[future]
-            try:
-                failed_partitions_map[cluster] = future.result()
-            except Exception as e:
-                log.error(f"[{cluster}] API Refresh 예외 발생: {e}")
-                log.error(f"[{cluster}] 전체 Partition을 Impala Connection으로 시도 합니다.")
-                failed_partitions_map[cluster] = [
-                    ",".join(f"{key}='{value}'" for key, value in partition_dict.items()) for partition_dict in partition_list
-                ]
+            for future in as_completed(future_map):
+                cluster = future_map[future]
+                try:
+                    failed_partitions_map[cluster] = future.result()
+                except Exception as e:
+                    log.error(f"[{cluster}] API Refresh 예외 발생: {e}")
+                    log.error(f"[{cluster}] 전체 Partition을 Impala Connection으로 시도 합니다.")
+                    failed_partitions_map[cluster] = [
+                        ",".join(f"{key}='{value}'" for key, value in partition_dict.items()) for partition_dict in partitions
+                    ]
     finally:
         for _, session in prepared.values():
             session.close()
@@ -562,7 +570,7 @@ def swap_refresh_task(cluster_list, metadata, target_date, partitions):
     main_count = count_list[0]
 
     if not all(count == main_count for count in count_list):
-        raise AirflowException("클러스터간 count 불일치: {count_list}")
+        raise AirflowException(f"클러스터간 count 불일치: {cluster_count_dict}")
 
     update_query = f"""
             update merge_log set after_count = {main_count}, update_time = now()
@@ -597,26 +605,23 @@ def table_group(table_config, refresh_flags):
 
 def create_monthly_dag(dag_id, config_variable, schedule):
     """
-    월별 병합 DAG를 생성하는 팩토리 함수. 운영용/소급용 DAG 모두 이 팩토리를 사용한다
-    (소급용은 create_monthly_backfill_dag가 schedule=None으로 감싸서 호출한다).
+    월별 병합 DAG를 생성하는 팩토리 함수.
 
     Args:
         dag_id (str): Airflow DAG ID. 예: 'Small-File-Merge-Monthly'
         config_variable (str): 테이블 설정을 담은 Airflow Variable 이름.
                                예: 'monthly_merge_table_config'
-        schedule (str or None): cron 표현식. 예: '0 1 * * *' (매일 01:00).
-                                None이면 수동 트리거 전용 DAG가 된다 (소급용).
+        schedule (str or None): cron 표현식. None이면 수동 트리거 전용 DAG가 된다.
 
     Returns:
         DAG 인스턴스 (Airflow가 전역 스코프에서 자동 인식)
 
     Variable 형식 예시:
         [
-            {"table_id": 1, "execute_date": 5, "months_ago": 1, "sort_columns": "col1,col2", "compression": "snappy"},
-            {"table_id": 2, "execute_date": 12, "months_ago": 1, "compression": "zstd"}
+            {"table_id": 1, "months_ago": 1, "sort_columns": "col1,col2", "compression": "snappy"},
+            {"table_id": 2, "months_ago": 1, "compression": "zstd"}
         ]
-        execute_date(1~31)가 DAG 실행일의 '일'과 일치하는 테이블만 병합되고, 나머지는
-        check_execute_date_task에서 skip 처리된다.
+        트리거 시점(data_interval_end, KST) 기준 months_ago개월 전 한 달 전체를 병합한다.
     """
     @dag(
         dag_id=dag_id,

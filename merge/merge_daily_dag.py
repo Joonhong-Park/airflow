@@ -63,7 +63,7 @@ def load_refresh_flags_task():
 
 
 @task(retries=retry_count, retry_delay=timedelta(seconds=retry_delay_seconds))
-def get_metadata_task(table_config: Dict, data_interval_end):
+def get_metadata_task(table_config: Dict, data_interval_end=None):
     table_id = table_config['table_id']
 
     query = f"""select db_name, table_name, save_path, partitions, domain
@@ -133,7 +133,7 @@ def impala_health_check_task(metadata, refresh_flags):
         if result_df is None:
             failed_clusters[cluster] = "impala 연결 실패"
         elif result_df.empty:
-            failed_clusters[cluster] = "{db_name}.{table_name}_t 테이블 없음"
+            failed_clusters[cluster] = f"{db_name}.{table_name}_t 테이블 없음"
         else:
             passed_clusters.append(cluster)
 
@@ -158,7 +158,7 @@ def log_before_count_task(metadata):
     cutoff_time = datetime.now().isoformat()
 
     count_query = f"select count(*) from {db_name}.{table_name}_t where {part1_column} = '{target_date}'"
-    result_df = impala_query(count_query, base_cluster, True)
+    result_df = impala_query(count_query, base_impala_cluster, True)
 
     # None: Impala 연결 실패 또는 쿼리 실행 오류
     if result_df is None:
@@ -218,8 +218,8 @@ def livy_task(metadata):
 
     livy_status = create_livy_batch(
         name=batch_name,
-        file="hdfs://path1/impala/merge/script/merge.py",
-        cluster="livy_cluster",
+        file=merge_pyspark_script,
+        cluster=livy_cluster,
         args=spark_args,
         driver_memory='10G',
         driver_cores=4,
@@ -241,7 +241,7 @@ def livy_task(metadata):
     # Livy 서버에 배치가 등록되기까지 약간의 지연이 있어 대기 후 조회
     time.sleep(5)
     try:
-        (livy_batch_id, livy_state) = get_livy_batch_id_by_name(batch_name, "livy_cluster")
+        (livy_batch_id, livy_state) = get_livy_batch_id_by_name(batch_name, livy_cluster)
     except Exception as e:
         raise AirflowFailException(f"Livy API 오류로 batch ID 조회 실패: {batch_name}: {e}")
 
@@ -252,7 +252,7 @@ def livy_task(metadata):
     log.info(f"livy batch id: {livy_batch_id}, initial state: {livy_state}")
 
     # get_livy_batch_by_id는 API 오류 시 None을 반환한다.
-    livy_batch_obj = get_livy_batch_by_id(livy_batch_id, "livy_cluster")
+    livy_batch_obj = get_livy_batch_by_id(livy_batch_id, livy_cluster)
     if livy_batch_obj is None:
         raise AirflowFailException(f"Livy batch 객체 조회 실패 (id={livy_batch_id})")
 
@@ -322,7 +322,7 @@ def compare_file_stats_task(metadata):
         parts = result.stdout.strip().split()
         after_stats[target_date] = {"file_cnt": int(parts[1]), "size_bytes": int(parts[2])}
     except Exception as e:
-        log.info(f"before 파일 통계 측정 실패: {e}")
+        log.info(f"after 파일 통계 측정 실패: {e}")
 
     def size_format(size_bytes: int):
         for unit in ["B", "KB", "MB", "GB"]:
@@ -331,8 +331,11 @@ def compare_file_stats_task(metadata):
             size_bytes /= 1024
         return f"{size_bytes:.2f} TB"
 
-    before = before_stats[target_date]
-    after = after_stats[target_date]
+    before = before_stats.get(target_date)
+    after = after_stats.get(target_date)
+    if not before or not after or before['file_cnt'] == 0 or before['size_bytes'] == 0:
+        log.warning(f"파일 통계가 없어 비교를 건너뜁니다: before={before}, after={after}")
+        return
 
     cnt_rate = (1 - after['file_cnt'] / before['file_cnt']) * 100
     size_rate = (1 - after['size_bytes'] / before['size_bytes']) * 100
@@ -346,7 +349,7 @@ def compare_file_stats_task(metadata):
         ""
     ]
 
-    log.info("\n".join(lines)
+    log.info("\n".join(lines))
 
 
 
@@ -387,7 +390,7 @@ def swap_refresh_task(cluster_list, partition_list, metadata):
     db_name = metadata['db_name']
     table_id = metadata['table_id']
     table_name = metadata['table_name']
-    part1_column = partition_cols[0]
+    part1_column = metadata['partition_cols'][0]
     target_date = metadata['target_date']
 
     temp_target_path = f"{temp_path}/{part1_column}={target_date}"
@@ -500,19 +503,19 @@ def swap_refresh_task(cluster_list, partition_list, metadata):
     # 1단계: API로 병렬 Refresh
     try:
         with ThreadPoolExecutor(max_workers=len(cluster_list)) as executor:
-        future_map = {
-            executor.submit(_refresh_partition, cluster, *prepared[cluster]): cluster for cluster in cluster_list
+            future_map = {
+                executor.submit(_refresh_partition, cluster, *prepared[cluster]): cluster for cluster in cluster_list
             }
-        for future in as_completed(future_map):
-            cluster = future_map[future]
-            try:
-                failed_partitions_map[cluster] = future.result()
-            except Exception as e:
-                log.error(f"[{cluster}] API Refresh 예외 발생: {e}")
-                log.error(f"[{cluster}] 전체 Partition을 Impala Connection으로 시도 합니다.")
-                failed_partitions_map[cluster] = [
-                    ",".join(f"{key}='{value}'" for key, value in partition_dict.items()) for partition_dict in partition_list
-                ]
+            for future in as_completed(future_map):
+                cluster = future_map[future]
+                try:
+                    failed_partitions_map[cluster] = future.result()
+                except Exception as e:
+                    log.error(f"[{cluster}] API Refresh 예외 발생: {e}")
+                    log.error(f"[{cluster}] 전체 Partition을 Impala Connection으로 시도 합니다.")
+                    failed_partitions_map[cluster] = [
+                        ",".join(f"{key}='{value}'" for key, value in partition_dict.items()) for partition_dict in partition_list
+                    ]
     finally:
         for _, session in prepared.values():
             session.close()
@@ -544,7 +547,7 @@ def swap_refresh_task(cluster_list, partition_list, metadata):
     main_count = count_list[0]
 
     if not all(count == main_count for count in count_list):
-        raise AirflowException("클러스터간 count 불일치: {count_list}")
+        raise AirflowException(f"클러스터간 count 불일치: {cluster_count_dict}")
 
     update_query = f"""
             update merge_log set after_count = {main_count}, update_time = now()
