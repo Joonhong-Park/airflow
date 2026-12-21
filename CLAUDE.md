@@ -65,8 +65,10 @@ Each table runs as a fixed task chain inside a `task_group` (`group_id=table_{ta
 
 ### Retry/idempotency design
 
-- Every task except `swap_refresh_task` has `retries=3`, `retry_delay=60s`. `AirflowFailException` bypasses
-  those retries; only other exceptions are retried.
+- Every task except `swap_refresh_task` has `retries=3`, `retry_delay=60s`. Transient failures (Impala connection,
+  `merge_log` write, Livy submission/RUNNING timeout, HDFS listing/manifest read) raise `AirflowException` and are
+  retried. Failures that would repeat (bad config, missing table, new file detected, empty manifest, any Livy step
+  after submission, Spark final state not `SUCCESS`) raise `AirflowFailException`, which bypasses retries.
 - `swap_refresh_task` checks whether the `temp` HDFS path still exists to decide whether a previous attempt
   already completed the swap. Swap order is `base → backup`, then `temp → base`; on failure it tries a
   `backup → base` rollback and logs the manual recovery command if that also fails.
@@ -77,7 +79,8 @@ Each table runs as a fixed task chain inside a `task_group` (`group_id=table_{ta
 
 ## Conventions worth knowing
 
-- Airflow connections: `postgres_db` (Postgres), `cluster1` (base Impala cluster for counts), `cluster2` (Livy),
+- Airflow connections: `postgres_db` (Postgres), `cluster1` (preferred Impala cluster for the before count; the
+  first other active cluster is used when `cluster1` is flagged off), `cluster2` (Livy),
   `http_{cluster}_impala` (Impala refresh API), plus the Impala clusters listed in `impala_refresh_flags`.
 - `impala_query` returns `None` on failure and never raises — callers must check for `None`.
   `postgres_query` raises on failure — callers use try/except.

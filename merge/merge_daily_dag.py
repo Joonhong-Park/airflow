@@ -124,22 +124,27 @@ def impala_health_check_task(metadata, refresh_flags):
     query = f"show tables in {db_name} like '{table_name}_t'"
 
     passed_clusters = []
-    failed_clusters = {}
+    conn_failed_clusters = []
+    missing_table_clusters = []
 
     for cluster, is_active in refresh_flags.items():
         if not is_active:
             continue
         result_df = impala_query(query, cluster, True)
         if result_df is None:
-            failed_clusters[cluster] = "impala 연결 실패"
+            conn_failed_clusters.append(cluster)
         elif result_df.empty:
-            failed_clusters[cluster] = f"{db_name}.{table_name}_t 테이블 없음"
+            missing_table_clusters.append(cluster)
         else:
             passed_clusters.append(cluster)
 
-    if failed_clusters:
-        log.error(f"health check 실패 클러스터: {failed_clusters}")
-        raise AirflowFailException("health check failed")
+    # 테이블 없음: 다시 시도해도 결과가 같으므로 즉시 실패
+    if missing_table_clusters:
+        raise AirflowFailException(f"{db_name}.{table_name}_t 테이블 없음: {missing_table_clusters}")
+
+    # 연결 실패: 일시적 장애일 수 있으므로 retry
+    if conn_failed_clusters:
+        raise AirflowException(f"impala 연결 실패 (retry 대상): {conn_failed_clusters}")
 
     if not passed_clusters:
         raise AirflowFailException("active 클러스터가 없습니다. refresh_flags Variable을 확인하세요.")
@@ -149,7 +154,7 @@ def impala_health_check_task(metadata, refresh_flags):
 
 
 @task(retries=retry_count, retry_delay=timedelta(seconds=retry_delay_seconds))
-def log_before_count_task(metadata):
+def log_before_count_task(metadata, cluster_list):
     table_id = metadata['table_id']
     db_name = metadata['db_name']
     table_name = metadata['table_name']
@@ -157,19 +162,24 @@ def log_before_count_task(metadata):
     target_date = metadata['target_date']
     cutoff_time = datetime.now().isoformat()
 
-    count_query = f"select count(*) from {db_name}.{table_name}_t where {part1_column} = '{target_date}'"
-    result_df = impala_query(count_query, base_impala_cluster, True)
+    # health check를 통과한(flag=true) 클러스터 중에서 count 조회 클러스터를 고른다.
+    # base_impala_cluster가 포함되어 있으면 우선 사용하고, 없으면 첫번째 클러스터를 사용한다.
+    count_cluster = base_impala_cluster if base_impala_cluster in cluster_list else cluster_list[0]
+    log.info(f"before count 조회 클러스터: {count_cluster}")
 
-    # None: Impala 연결 실패 또는 쿼리 실행 오류
+    count_query = f"select count(*) from {db_name}.{table_name}_t where {part1_column} = '{target_date}'"
+    result_df = impala_query(count_query, count_cluster, True)
+
+    # None: Impala 연결 실패 또는 쿼리 실행 오류 → 일시적 장애일 수 있으므로 retry
     if result_df is None:
-        raise AirflowFailException(
-            f"Impala 연결 오류로 count 조회 실패:[{base_impala_cluster}] {db_name}.{table_name}_t / {target_date}"
+        raise AirflowException(
+            f"Impala 연결 오류로 count 조회 실패:[{count_cluster}] {db_name}.{table_name}_t / {target_date}"
         )
 
     # empty: count(*) 는 항상 1행을 반환해야 하므로 비어있으면 비정상
     if result_df.empty:
         raise AirflowFailException(
-            f"count 쿼리 결과가 비어있습니다:[{base_impala_cluster}] {db_name}.{table_name}_t / {target_date}"
+            f"count 쿼리 결과가 비어있습니다:[{count_cluster}] {db_name}.{table_name}_t / {target_date}"
         )
 
     count = int(result_df.iloc[0, 0])
@@ -189,7 +199,7 @@ def log_before_count_task(metadata):
     try:
         postgres_query(pg_conn_id, insert_query, commit=True)
     except Exception as e:
-        raise AirflowFailException(f"merge_log before_count 기록 실패 (table_id={table_id}, target_date={target_date}): {e}")
+        raise AirflowException(f"merge_log before_count 기록 실패 (table_id={table_id}, target_date={target_date}): {e}")
 
     log.info(f"merge_log before_count 기록 완료 | table_id: {table_id} | target_date: {target_date} | before_count: {count}")
 
@@ -235,8 +245,10 @@ def livy_task(metadata):
         }
     )
 
+    # 제출 실패/RUNNING 미도달 시 wrapper가 배치를 kill하므로 재제출해도 안전 → retry
+    # 제출 이후 단계의 실패는 Spark가 이미 실행 중일 수 있어 retry하지 않는다 (같은 temp 경로 중복 쓰기 방지)
     if not livy_status:
-        raise AirflowFailException(f"Livy 배치 제출 실패 또는 RUNNING 상태 미달: {batch_name}")
+        raise AirflowException(f"Livy 배치 제출 실패 또는 RUNNING 상태 미달: {batch_name}")
 
     # Livy 서버에 배치가 등록되기까지 약간의 지연이 있어 대기 후 조회
     time.sleep(5)
@@ -274,12 +286,17 @@ def check_new_file_task(metadata, cutoff_time):
 
     cutoff = datetime.fromisoformat(cutoff_time) - timedelta(minutes=1)
 
-    result = subprocess.run(["hdfs", "dfs", "-ls", "-R", base_target_path], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise AirflowFailException(f"source 경로 조회 실패: {result.stderr}")
+    # -ls -d: 날짜 디렉토리 자신 (파티션이 날짜 하나뿐인 테이블은 파일이 이 디렉토리에 바로 쌓인다)
+    # -ls -R: 하위 디렉토리 (2단 파티션)
+    listing = []
+    for ls_args in (["-ls", "-d"], ["-ls", "-R"]):
+        result = subprocess.run(["hdfs", "dfs", *ls_args, base_target_path], capture_output=True, text=True)
+        if result.returncode != 0:
+            raise AirflowException(f"source 경로 조회 실패 (retry 대상): {result.stderr}")
+        listing.extend(result.stdout.splitlines())
 
     detected = None
-    for line in result.stdout.splitlines():
+    for line in listing:
         if not line.startswith("d"):
             continue
         parts = line.split()
@@ -365,9 +382,9 @@ def get_partitions_task(metadata):
             check=True
         )
     except subprocess.CalledProcessError as e:
-        raise AirflowFailException(f"manifest HDFS 읽기 실패: {e.stderr}")
+        raise AirflowException(f"manifest HDFS 읽기 실패 (retry 대상): {e.stderr}")
     except Exception as e:
-        raise AirflowFailException(f"manifest 읽기 실패: {e}")
+        raise AirflowException(f"manifest 읽기 실패 (retry 대상): {e}")
 
     try:
         partition_list = [json.loads(line) for line in manifest_json.stdout.splitlines() if line.strip()]
@@ -565,7 +582,7 @@ def swap_refresh_task(cluster_list, partition_list, metadata):
 def table_group(table_config, refresh_flags):
     metadata = get_metadata_task(table_config)
     cluster_list = impala_health_check_task(metadata, refresh_flags)
-    log_before = log_before_count_task.override(task_id="count_before")(metadata)
+    log_before = log_before_count_task.override(task_id="count_before")(metadata, cluster_list)
     livy_job = livy_task(metadata)
     check_new_file = check_new_file_task(metadata, log_before)
     compare_file_stats = compare_file_stats_task(metadata)

@@ -43,7 +43,7 @@ Impala(base) count → Spark(Livy)로 병합 → HDFS temp 저장
 |---|---|---|
 | Airflow 3 | - | DAG 스케줄링 및 태스크 오케스트레이션 |
 | Livy (Spark) | `cluster2` (큐 `impalaetl`) | 소파일 병합 실행 |
-| Impala | `cluster1`(count 기준) 및 `impala_refresh_flags`의 클러스터 | 테이블 조회, count |
+| Impala | `impala_refresh_flags`의 클러스터 (before count는 `cluster1` 우선) | 테이블 조회, count |
 | Impala refresh API | `http_{cluster}_impala` | partition refresh (실패 시 Impala 직접 연결로 대체) |
 | HDFS | - | base / temp / backup 경로 관리 |
 | PostgreSQL | `postgres_db` | 테이블 메타정보(`table_meta`) 및 병합 로그(`merge_log`) |
@@ -129,7 +129,8 @@ Impala(base) count → Spark(Livy)로 병합 → HDFS temp 저장
 ```
 
 - `flag: true` — health check 후 refresh 및 count 수행
-- `flag: false` — 해당 클러스터 skip (점검 중인 클러스터 임시 제외 등)
+- `flag: false` — 해당 클러스터 skip (점검 중인 클러스터 임시 제외 등). health check, before count, refresh,
+  after count 모두에서 제외된다. `cluster1`을 끄면 before count는 flag가 true인 첫번째 클러스터에서 조회한다.
 - active 클러스터가 하나도 없으면 `impala_health_check_task`가 fail
 - refresh API connection `http_{cluster}_impala`가 각 클러스터마다 등록되어 있어야 함
 
@@ -249,7 +250,9 @@ DOMAIN_PATH_MAP = {
 ### 7.0 retry 동작
 
 - `swap_refresh_task`를 제외한 태스크는 `retries=3`, 60초 간격.
-- 단, 코드에서 `AirflowFailException`으로 실패 처리한 경우(설정 누락, 연결 실패, Livy 실패 등)는 retry 없이 즉시 fail한다.
+- 자동 retry되는 실패: Impala 연결 실패, `merge_log` 기록 실패, Livy 제출 실패/RUNNING 미도달, HDFS 조회·manifest 읽기 실패.
+- 즉시 fail(retry 없음)되는 실패: 설정 오류(Variable, `table_meta`, domain, `days_ago`/`months_ago`), 테이블 없음,
+  active 클러스터 없음, 신규 파일 감지, manifest 비어 있음/파싱 실패, Livy 제출 이후 조회 실패, Spark 작업 실패.
 - `swap_refresh_task`는 retry가 없다. 원인 조치 후 해당 태스크를 **Clear**하여 재실행한다
   (temp 경로가 이미 없으면 swap을 건너뛰고 refresh부터 진행하므로 안전하다).
 
@@ -273,7 +276,7 @@ DOMAIN_PATH_MAP = {
 
 | 원인 | 조치 |
 |---|---|
-| Impala 연결 실패 | 해당 클러스터 상태 확인. 점검 중이면 `impala_refresh_flags`에서 `flag: false` 처리 |
+| Impala 연결 실패 (자동 retry 후에도 실패) | 해당 클러스터 상태 확인. 점검 중이면 `impala_refresh_flags`에서 `flag: false` 처리 |
 | `{db}.{table}_t 테이블 없음` | Impala 테이블 존재 여부, `table_meta`의 `db_name`/`table_name` 확인 |
 | active 클러스터 없음 | 최소 1개 이상 `flag: true`로 설정 |
 
@@ -281,15 +284,16 @@ DOMAIN_PATH_MAP = {
 
 | 원인 | 조치 |
 |---|---|
-| Impala 연결 오류 | `cluster1` 상태 확인 후 Clear |
+| Impala 연결 오류 (자동 retry 후에도 실패) | 로그의 `before count 조회 클러스터` 상태 확인. 점검 중이면 `flag: false` 처리 후 Clear |
 | 대상 날짜/월 데이터 없음 (skipped) | 정상 동작. 이후 태스크 전체 skip |
-| `merge_log` 기록 실패 | PostgreSQL 연결 상태 확인 |
+| `merge_log` 기록 실패 (자동 retry 후에도 실패) | PostgreSQL 연결 상태 확인 |
 
 #### `livy_task`
 
 | 원인 | 조치 |
 |---|---|
-| 배치 제출 실패 또는 120초 내 RUNNING 미도달 | Livy/YARN 큐(`impalaetl`) 상태 확인 |
+| 배치 제출 실패 또는 120초 내 RUNNING 미도달 (자동 retry 후에도 실패) | Livy/YARN 큐(`impalaetl`) 상태 확인 |
+| batch id/객체 조회 실패 (retry 없음) | Livy UI에서 해당 배치가 아직 실행 중인지 확인. 끝난 뒤 Clear |
 | Spark 작업 실패 (`state != SUCCESS`) | Livy UI에서 배치 로그 확인. 배치명: `Small-file-merge-{daily\|monthly}-{table_name}_{YYYYmmdd_HHMMSS}` |
 
 #### `check_new_file_task` (일별)
@@ -297,6 +301,7 @@ DOMAIN_PATH_MAP = {
 | 원인 | 조치 |
 |---|---|
 | 병합 중 base 경로에 새 파일 유입 감지 | 적재 완료 후 `count_before`부터 Clear하여 재실행 (swap 시 신규 데이터 유실 방지 목적) |
+| source 경로 조회 실패 (자동 retry 후에도 실패) | HDFS 상태 및 base 날짜 경로 존재 여부 확인 |
 
 #### `compare_file_stats_task`
 
@@ -306,7 +311,7 @@ DOMAIN_PATH_MAP = {
 
 | 원인 | 조치 |
 |---|---|
-| manifest 파일 없음 | `livy_task` 성공 여부 확인. `hdfs dfs -ls {temp_path}/manifest/` |
+| manifest 파일 없음 / HDFS 읽기 실패 (자동 retry 후에도 실패) | `livy_task` 성공 여부 확인. `hdfs dfs -ls {temp_path}/manifest/` |
 | manifest JSON 파싱 오류 / 비어 있음 | manifest 파일 내용과 Spark 작업 결과 확인 |
 
 #### `swap_refresh_task`
