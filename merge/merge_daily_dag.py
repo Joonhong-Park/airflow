@@ -300,19 +300,58 @@ def check_new_file_task(metadata, cutoff_time):
     log.info(f"신규 파일 유입 없음 확인: {base_target_path}")
 
 
+@task(retries=retry_count, retry_delay=timedelta(seconds=retry_delay_seconds))
+def compare_file_stats_task(metadata):
+    save_path = metadata['save_path']
+    temp_path = metadata['temp_path']
+    part1_column = metadata['partition_cols'][0]
+    target_date = metadata['target_date']
+
+    before_stats = {}
+    try:
+        result = subprocess.run(["hdfs", "dfs", "-count", f"{save_path}/{part1_column}={target_date}"], capture_output=True, text=True)
+        parts = result.stdout.strip().split()
+        before_stats[target_date] = {"file_cnt": int(parts[1]), "size_bytes": int(parts[2])}
+    except Exception as e:
+        log.info(f"before 파일 통계 측정 실패: {e}")
+
+    after_stats = {}
+
+    try:
+        result = subprocess.run(["hdfs", "dfs", "-count", f"{temp_path}/{part1_column}={target_date}"], capture_output=True, text=True)
+        parts = result.stdout.strip().split()
+        after_stats[target_date] = {"file_cnt": int(parts[1]), "size_bytes": int(parts[2])}
+    except Exception as e:
+        log.info(f"before 파일 통계 측정 실패: {e}")
+
+    def size_format(size_bytes: int):
+        for unit in ["B", "KB", "MB", "GB"]:
+            if size_bytes < 1024:
+                return f"{size_bytes:.2f} {unit}"
+            size_bytes /= 1024
+        return f"{size_bytes:.2f} TB"
+
+    before = before_stats[target_date]
+    after = after_stats[target_date]
+
+    cnt_rate = (1 - after['file_cnt'] / before['file_cnt']) * 100
+    size_rate = (1 - after['size_bytes'] / before['size_bytes']) * 100
+
+    lines = [
+        "",
+        f"[ Merge 전후 파일 비교 ] {metadata['db_name']}.{metadata['table_name']}",
+        "partition | before count | after count | before size | after size",
+        f"{part1_column}={target_date} | {before['file_cnt']:,} | {after['file_cnt']:,} | {size_format(before['size_bytes'])} | {size_format(after['size_bytes'])}",
+        f"파일 감소율: {cnt_rate:.1f}% | 사이즈 감소율: {size_rate:.1f}%",
+        ""
+    ]
+
+    log.info("\n".join(lines)
 
 
 
-@task
+@task(retries=retry_count, retry_delay=timedelta(seconds=retry_delay_seconds))
 def get_partitions_task(metadata):
-    """
-    Spark 작업이 temp 경로에 생성한 manifest 파일을 읽어 파티션 목록을 반환한다.
-    manifest는 1줄 1 JSON 형식이며, 파티션 컬럼 순서가 보장된 상태로 저장된다.
-
-    Returns:
-        list[dict]: 파티션 정보 목록. 예: [{"dt": "2024-01-01", "hour": "00"}, ...]
-                    swap_refresh_task에서 Impala refresh 쿼리 생성에 사용된다.
-    """
     manifest_path = f"{metadata['temp_path']}/manifest/*.json"
 
     try:
@@ -342,45 +381,24 @@ def get_partitions_task(metadata):
 
 @task
 def swap_refresh_task(cluster_list, partition_list, metadata):
-    """
-    HDFS swap 후 Impala partition refresh 및 after_count 검증을 수행한다.
-
-    [HDFS Swap 순서]
-        1. base/{part1}={date} → backup/{part1}={date}  (기존 데이터 백업)
-        2. temp/{part1}={date} → base/{part1}={date}    (병합 결과 반영)
-        실패 시: backup/{part1}={date} → base/{part1}={date} 롤백
-
-    [retry 안전성]
-        retry 진입 시 temp 경로 존재 여부를 먼저 확인한다.
-        temp가 없으면 이미 swap이 완료된 것으로 판단하고 refresh 단계로 바로 진행한다.
-        롤백까지 실패한 경우에는 수동 복구가 필요하다.
-
-    [Impala Refresh]
-        health check를 통과한 클러스터들에 대해 ThreadPoolExecutor로 병렬 refresh.
-        모든 클러스터의 after_count가 일치해야 정상으로 판단한다.
-    """
-    db_name = metadata['db_name']
-    table_name = metadata['table_name']
-    table_id = metadata['table_id']
-    partition_cols = metadata['partition_cols']   # 최대 2개, 첫번째는 항상 날짜
-    part1_column = partition_cols[0]
-    target_date = metadata['target_date']
     base_path = metadata['save_path']
     temp_path = metadata['temp_path']
     backup_path = metadata['backup_path']
+    db_name = metadata['db_name']
+    table_id = metadata['table_id']
+    table_name = metadata['table_name']
+    part1_column = partition_cols[0]
+    target_date = metadata['target_date']
 
     temp_target_path = f"{temp_path}/{part1_column}={target_date}"
     base_target_path = f"{base_path}/{part1_column}={target_date}"
     backup_target_path = f"{backup_path}/{part1_column}={target_date}"
 
     # retry 시 swap이 이미 완료된 경우 refresh 단계로 바로 진행
-    temp_exists = subprocess.run(
-        ["hdfs", "dfs", "-test", "-e", temp_target_path],
-        capture_output=True
-    ).returncode == 0
+    temp_exists = subprocess.run(["hdfs", "dfs", "-test", "-e", temp_target_path]).returncode == 0
 
     if not temp_exists:
-        log.info(f"temp 경로가 존재하지 않음, 이미 swap 완료된 것으로 판단하고 refresh로 진행: {temp_target_path}")
+        log.info(f"Data Swap 이미 완료. Refresh로 넘어갑니다.")
     else:
         try:
             subprocess.run(["hdfs", "dfs", "-mkdir", "-p", backup_path], check=True, capture_output=True, text=True)
@@ -403,83 +421,135 @@ def swap_refresh_task(cluster_list, partition_list, metadata):
                 log.warning(
                     f"롤백 실패 - 수동 복구 필요. 아래 명령어를 순서대로 실행하세요:\n"
                     f"  1. hdfs dfs -mv {backup_target_path} {base_path}\n"
-                    f"  2. hdfs dfs -rm -r {temp_target_path}  # 병합 결과 정리 (선택)\n"
                     f"롤백 실패 원인: {rollback_e.stderr}"
                 )
             raise AirflowFailException(f"HDFS swap 실패: {e.stderr}")
+
         log.info(f"hdfs swap complete: {base_target_path} -> {backup_path}, {temp_target_path} -> {base_path}")
 
-    def _refresh_partition(cluster):
-        """
-        단일 클러스터에 대해 파티션 refresh 후 after_count를 반환한다.
-        ThreadPoolExecutor에 의해 클러스터별로 병렬 호출된다.
-        """
+
+    def _prepare_sessions(cluster_list: List):
+        prepared = {}
+        for cluster in cluster_list:
+            hook = HttpHook(method='GET', http_conn_id=f'http_{cluster}_impala')
+            session = hook.get_conn()
+            prepared[cluster] = (hook, session)
+        return prepared
+
+
+    def _refresh_partition(cluster:str, hook:HttpHook, session:Session):
+        end_point = '/api/partition/refresh'
+        url = hook.url_from_endpoint(end_point)
+        failed_partitions = []
         max_retries = 3
 
-        # manifest 파티션 순서(첫번째=날짜)가 보장된 상태로 저장되어 있어 순서대로 refresh
         for partition_dict in partition_list:
             spec_items = [f"{key}='{value}'" for key, value in partition_dict.items()]
             partition_spec = ",".join(spec_items)
+            params={"dbName": db_name, "tableName": f'{table_name}_t', "partitionName": partition_spec}
+
             for attempt in range(1, max_retries + 1):
                 try:
-                    refresh_query = f"refresh {db_name}.{table_name}_t partition ({partition_spec})"
-                    impala_query(refresh_query, cluster)
-                    log.info(f"[{cluster}] partition refresh success: {partition_spec}")
+                    response = session.get(url, params=params, timeout=60)
+                    response.raise_for_status()
                     break
-                except Exception as e:
-                    log.warning(f"[{cluster}] partition refresh attempt {attempt}/{max_retries} failed: {e}")
-                    time.sleep(5)
+                except Exception as api_e:
+                    log.warning(f"[{cluster}][API] partition refresh attempt {attempt}/{max_retries} failed: {api_e}")
+                    if attempt < max_retries:
+                        time.sleep(5)
             else:
-                raise AirflowFailException(f"[{cluster}] partition refresh failed: {partition_spec}")
+                log.warning(f"[{cluster}] API {max_retries}회 실패 -> fallback 대상")
+                failed_partitions.append(partition_spec)
+        
+        return failed_partitions
 
-        # refresh 후 count 조회로 데이터 반영 확인
+
+    def _fallback_refresh(cluster:str, failed_partitions:list):
+        for partition_spec in failed_partitions:
+            try:
+                impala_query(f"refresh {db_name}.{table_name}_t partition ({partition_spec})", cluster)
+                log.info(f"[{cluster}] partition refresh success: {partition_spec}")
+            except Exception as fallback_e:
+                log.error(f"[{cluster}] fallback Refresh 실패: {partition_spec}. {fallback_e}")
+                return False
+        return True
+
+    
+    def _count(cluster:str):
+        max_retries = 3
         for attempt in range(1, max_retries + 1):
             try:
                 count_query = f"select count(*) from {db_name}.{table_name}_t where {part1_column} = '{target_date}'"
                 result_df = impala_query(count_query, cluster, True)
                 count = int(result_df.iloc[0, 0])
-                return {cluster: count}
-            except Exception as e:
-                log.warning(f"[{cluster}] count query attempt {attempt}/{max_retries} failed: {e}")
-                time.sleep(5)
-        else:
-            raise AirflowFailException(f"[{cluster}] count query failed after {max_retries} retries")
+                return count
+            except Exception as count_e:
+                log.warning(f"[{cluster}] count query attempt {attempt}/{max_retries} failed: {count_e}")
+                if attempt < max_retries:
+                    time.sleep(30)
+                else:
+                    log.error(f"[{cluster}] {target_date} 모든 Count 시도가 실패했습니다.")
+        return None
 
-    # 클러스터별 병렬 refresh 실행
-    cluster_count_dict = {}
+    # 준비: 클러스터별 Session 생성
+    prepared = _prepare_sessions(cluster_list)
+
     failed_clusters = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(cluster_list)) as executor:
-        future_map = {executor.submit(_refresh_partition, cluster): cluster for cluster in cluster_list}
-        for future in concurrent.futures.as_completed(future_map):
+    failed_partitions_map = {}
+
+    # 1단계: API로 병렬 Refresh
+    try:
+        with ThreadPoolExecutor(max_workers=len(cluster_list)) as executor:
+        future_map = {
+            executor.submit(_refresh_partition, cluster, *prepared[cluster]): cluster for cluster in cluster_list
+            }
+        for future in as_completed(future_map):
             cluster = future_map[future]
             try:
-                cluster_count_dict.update(future.result())
+                failed_partitions_map[cluster] = future.result()
             except Exception as e:
-                log.error(f"[{cluster}] refresh/count 실패: {e}")
-                failed_clusters.append(cluster)
+                log.error(f"[{cluster}] API Refresh 예외 발생: {e}")
+                log.error(f"[{cluster}] 전체 Partition을 Impala Connection으로 시도 합니다.")
+                failed_partitions_map[cluster] = [
+                    ",".join(f"{key}='{value}'" for key, value in partition_dict.items()) for partition_dict in partition_list
+                ]
+    finally:
+        for _, session in prepared.values():
+            session.close()
+
+    # 2단계: API 실패 클러스터만 메인 스레드에서 순차 Fallback
+    for cluster in cluster_list:
+        failed_partitions = failed_partitions_map.get(cluster)
+        if failed_partitions and not _fallback_refresh(cluster, failed_partitions):
+            failed_clusters.append(cluster)
 
     if failed_clusters:
         raise AirflowFailException(f"다음 클러스터 refresh 실패: {failed_clusters}")
 
-    log.info(f"cluster count results: {cluster_count_dict}")
+    # 3단계: count
+    cluster_count_dict = {}
+    count_failed = []
+    for cluster in cluster_list:
+        count = _count(cluster)
+        if count is None:
+            count_failed.append(cluster)
+        else:
+            cluster_count_dict[cluster] = count
 
+    if count_failed:
+        raise AirflowFailException(f"Count 실패 클러스터: {count_failed}")
+
+    # 4단계: count 검증 후 merge_log 업데이트
     count_list = list(cluster_count_dict.values())
-
-    if not count_list:
-        raise AirflowFailException("클러스터 count 결과가 없습니다.")
-
     main_count = count_list[0]
 
-    # 클러스터 간 count 불일치는 refresh 누락 또는 복제 지연을 의미한다.
-    # AirflowException(retry 가능)으로 처리하여 일시적 지연 상황에 대응한다.
     if not all(count == main_count for count in count_list):
-        raise AirflowException("클러스터간 count 불일치")
+        raise AirflowException("클러스터간 count 불일치: {count_list}")
 
     update_query = f"""
             update merge_log set after_count = {main_count}, update_time = now()
             where table_id = '{table_id}' and target_date = '{target_date}'
             """
-
     try:
         postgres_query(pg_conn_id, update_query, commit=True)
     except Exception as e:
@@ -494,46 +564,28 @@ def table_group(table_config, refresh_flags):
     cluster_list = impala_health_check_task(metadata, refresh_flags)
     log_before = log_before_count_task.override(task_id="count_before")(metadata)
     livy_job = livy_task(metadata)
-    source_check = check_new_file_task(metadata, log_before)
+    check_new_file = check_new_file_task(metadata, log_before)
+    compare_file_stats = compare_file_stats_task(metadata)
     partition_list = get_partitions_task(metadata)
     swap_refresh = swap_refresh_task(cluster_list, partition_list, metadata)
 
-    # impala_health_check_task 완료 후 count_before 실행 (cluster_list 의존)
-    # 이후 livy → check_new_file → get_partitions → swap_refresh 순서로 직렬 실행
-    # log_before가 반환하는 cutoff_time을 check_new_file_task가 소비한다
-    cluster_list >> log_before >> livy_job >> source_check >> partition_list >> swap_refresh
+    cluster_list >> log_before >> livy_job >> check_new_file >> compare_file_stats >> partition_list >> swap_refresh
 
 
 def create_daily_dag(dag_id, config_variable, schedule):
-    """
-    일별 병합 DAG를 생성하는 팩토리 함수.
-
-    Args:
-        dag_id (str): Airflow DAG ID. 예: 'Small-File-Merge-Daily-2am'
-        config_variable (str): 테이블 설정을 담은 Airflow Variable 이름.
-                               예: 'daily_table_2am_config'
-        schedule (str): cron 표현식 또는 preset. 예: '0 2 * * *'
-
-    Returns:
-        DAG 인스턴스 (Airflow가 전역 스코프에서 자동 인식)
-
-    Variable 형식 예시:
-        [
-            {"table_id": 1, "days_ago": 1, "sort_columns": "col1,col2", "compression": "snappy"},
-            {"table_id": 2, "days_ago": 1, "compression": "zstd"}
-        ]
-    """
     @dag(
         dag_id=dag_id,
         schedule=schedule,
         start_date=pendulum.datetime(2026, 4, 14, tz='Asia/Seoul'),
+        catchup=False,
         default_args={
             'depends_on_past': False,
             'weight_rule': WeightRule.UPSTREAM,
             'on_failure_callback': dag_failure_alarm,
         },
-        max_active_runs=1,      # 동일 DAG 중복 실행 방지
-        max_active_tasks=5      # 동시 처리 테이블 수 제한 (23개 중 최대 5개)
+        max_active_runs=1,
+        max_active_tasks=5,
+        tags=["daily","livy","merge"]
     )
     def daily_merge_dag():
         refresh_flags_dict = load_refresh_flags_task()
