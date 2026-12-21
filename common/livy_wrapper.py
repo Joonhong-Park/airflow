@@ -53,7 +53,7 @@ def create_livy_batch(name, file, cluster, args=None, py_files=None, files=None,
         conf=livy_spark_conf
     )
 
-    for i in range(60):
+    for i in range(120):
         if livy_batch.state == SessionState.RUNNING:
             return True
         time.sleep(1)
