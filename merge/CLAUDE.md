@@ -27,6 +27,12 @@
 | `merge_workspace_path` | `hdfs://path1.com/impala/merge` | temp/backup 루트 |
 | `DOMAIN_PATH_MAP` | `path1`~`path3` | domain → HDFS base URL |
 | `retry_count` / `retry_delay_seconds` | `3` / `60` | 태스크 공통 retry |
+| `refresh_api_retries` / `refresh_api_retry_sleep_seconds` / `refresh_api_timeout_seconds` | `3` / `5` / `60` | refresh API 파티션당 재시도·간격·timeout |
+| `count_retries` / `count_retry_sleep_seconds` | `3` / `30` | 클러스터별 after count 재시도·간격 |
+| `livy_register_wait_seconds` | `5` | Livy 배치 제출 후 등록 대기 |
+
+모듈 헬퍼(두 파일 동일): `_hdfs(*args, check=False)`(hdfs dfs 실행), `_hdfs_count(path)`(`-count` 결과 파싱,
+실패 시 빈 dict), `_partition_spec(dict)`(Impala partition spec 문자열). HDFS 호출은 이 헬퍼를 통해서 한다.
 
 ## DAG 설정
 

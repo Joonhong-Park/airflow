@@ -11,7 +11,7 @@ and [merge/CLAUDE.md](merge/CLAUDE.md) — read the relevant one before editing 
 
 ## Environment & validation
 
-- Targets **Airflow 3** (`from airflow.sdk import dag, task, task_group, WeightRule`). No local Airflow install,
+- Targets **Airflow 3** (`from airflow.sdk import dag, task, task_group, WeightRule, Variable`). No local Airflow install,
   dependency manifest, or test suite — DAGs run on a remote Airflow cluster.
 - The practical local check is Python syntax/compile validity:
   ```bash
