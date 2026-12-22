@@ -4,9 +4,8 @@ from datetime import timedelta, datetime
 from typing import Dict, List
 from requests import Session
 
-from airflow.sdk import dag, task, task_group, WeightRule
+from airflow.sdk import dag, task, task_group, WeightRule, Variable
 from airflow.providers.http.hooks.http import HttpHook
-from airflow.models import Variable
 from airflow.exceptions import AirflowFailException, AirflowException, AirflowSkipException
 from livy import SessionState
 
@@ -41,6 +40,45 @@ DOMAIN_PATH_MAP = {
 
 retry_count = 3
 retry_delay_seconds = 60
+
+# swap_refresh_task / livy_task 내부 재시도 설정
+refresh_api_retries = 3              # partition refresh API 파티션당 시도 횟수
+refresh_api_retry_sleep_seconds = 5  # refresh API 재시도 간격
+refresh_api_timeout_seconds = 60     # refresh API 요청 timeout
+count_retries = 3                    # 클러스터별 after count 시도 횟수
+count_retry_sleep_seconds = 30       # after count 재시도 간격
+livy_register_wait_seconds = 5       # Livy 배치 등록 지연 대기
+
+
+def _hdfs(*args, check=False):
+    """hdfs dfs 명령을 실행한다. check=True면 실패 시 subprocess.CalledProcessError를 올린다."""
+    return subprocess.run(["hdfs", "dfs", *args], capture_output=True, text=True, check=check)
+
+
+def _hdfs_count(path):
+    """
+    hdfs dfs -count 결과를 {경로: {"file_cnt": int, "size_bytes": int}}로 반환한다.
+    glob 경로면 여러 항목을 반환한다. 조회에 실패하면 경고 로그 후 빈 dict를 반환한다.
+    """
+    stats = {}
+    try:
+        result = _hdfs("-count", path)
+        if result.returncode != 0:
+            log.info(f"파일 통계 측정 실패: {path}: {result.stderr.strip()}")
+            return stats
+        for line in result.stdout.strip().splitlines():
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            stats[parts[3]] = {"file_cnt": int(parts[1]), "size_bytes": int(parts[2])}
+    except Exception as e:
+        log.info(f"파일 통계 측정 실패: {path}: {e}")
+    return stats
+
+
+def _partition_spec(partition_dict):
+    """manifest 파티션 dict를 Impala partition spec 문자열로 변환한다. 예: dt='2024-01-01',hour='00'"""
+    return ",".join(f"{key}='{value}'" for key, value in partition_dict.items())
 
 
 @task(retries=retry_count, retry_delay=timedelta(seconds=retry_delay_seconds))
@@ -124,22 +162,27 @@ def impala_health_check_task(metadata, refresh_flags):
     query = f"show tables in {db_name} like '{table_name}_t'"
 
     passed_clusters = []
-    failed_clusters = {}
+    conn_failed_clusters = []
+    missing_table_clusters = []
 
     for cluster, is_active in refresh_flags.items():
         if not is_active:
             continue
         result_df = impala_query(query, cluster, True)
         if result_df is None:
-            failed_clusters[cluster] = "impala 연결 실패"
+            conn_failed_clusters.append(cluster)
         elif result_df.empty:
-            failed_clusters[cluster] = f"{db_name}.{table_name}_t 테이블 없음"
+            missing_table_clusters.append(cluster)
         else:
             passed_clusters.append(cluster)
 
-    if failed_clusters:
-        log.error(f"health check 실패 클러스터: {failed_clusters}")
-        raise AirflowFailException("health check failed")
+    # 테이블 없음: 다시 시도해도 결과가 같으므로 즉시 실패
+    if missing_table_clusters:
+        raise AirflowFailException(f"{db_name}.{table_name}_t 테이블 없음: {missing_table_clusters}")
+
+    # 연결 실패: 일시적 장애일 수 있으므로 retry
+    if conn_failed_clusters:
+        raise AirflowException(f"impala 연결 실패 (retry 대상): {conn_failed_clusters}")
 
     if not passed_clusters:
         raise AirflowFailException("active 클러스터가 없습니다. refresh_flags Variable을 확인하세요.")
@@ -149,7 +192,7 @@ def impala_health_check_task(metadata, refresh_flags):
 
 
 @task(retries=retry_count, retry_delay=timedelta(seconds=retry_delay_seconds))
-def log_before_count_task(metadata):
+def log_before_count_task(metadata, cluster_list):
     table_id = metadata['table_id']
     db_name = metadata['db_name']
     table_name = metadata['table_name']
@@ -157,19 +200,24 @@ def log_before_count_task(metadata):
     target_date = metadata['target_date']
     cutoff_time = datetime.now().isoformat()
 
-    count_query = f"select count(*) from {db_name}.{table_name}_t where {part1_column} = '{target_date}'"
-    result_df = impala_query(count_query, base_impala_cluster, True)
+    # health check를 통과한(flag=true) 클러스터 중에서 count 조회 클러스터를 고른다.
+    # base_impala_cluster가 포함되어 있으면 우선 사용하고, 없으면 첫번째 클러스터를 사용한다.
+    count_cluster = base_impala_cluster if base_impala_cluster in cluster_list else cluster_list[0]
+    log.info(f"before count 조회 클러스터: {count_cluster}")
 
-    # None: Impala 연결 실패 또는 쿼리 실행 오류
+    count_query = f"select count(*) from {db_name}.{table_name}_t where {part1_column} = '{target_date}'"
+    result_df = impala_query(count_query, count_cluster, True)
+
+    # None: Impala 연결 실패 또는 쿼리 실행 오류 → 일시적 장애일 수 있으므로 retry
     if result_df is None:
-        raise AirflowFailException(
-            f"Impala 연결 오류로 count 조회 실패:[{base_impala_cluster}] {db_name}.{table_name}_t / {target_date}"
+        raise AirflowException(
+            f"Impala 연결 오류로 count 조회 실패:[{count_cluster}] {db_name}.{table_name}_t / {target_date}"
         )
 
     # empty: count(*) 는 항상 1행을 반환해야 하므로 비어있으면 비정상
     if result_df.empty:
         raise AirflowFailException(
-            f"count 쿼리 결과가 비어있습니다:[{base_impala_cluster}] {db_name}.{table_name}_t / {target_date}"
+            f"count 쿼리 결과가 비어있습니다:[{count_cluster}] {db_name}.{table_name}_t / {target_date}"
         )
 
     count = int(result_df.iloc[0, 0])
@@ -189,7 +237,7 @@ def log_before_count_task(metadata):
     try:
         postgres_query(pg_conn_id, insert_query, commit=True)
     except Exception as e:
-        raise AirflowFailException(f"merge_log before_count 기록 실패 (table_id={table_id}, target_date={target_date}): {e}")
+        raise AirflowException(f"merge_log before_count 기록 실패 (table_id={table_id}, target_date={target_date}): {e}")
 
     log.info(f"merge_log before_count 기록 완료 | table_id: {table_id} | target_date: {target_date} | before_count: {count}")
 
@@ -235,11 +283,13 @@ def livy_task(metadata):
         }
     )
 
+    # 제출 실패/RUNNING 미도달 시 wrapper가 배치를 kill하므로 재제출해도 안전 → retry
+    # 제출 이후 단계의 실패는 Spark가 이미 실행 중일 수 있어 retry하지 않는다 (같은 temp 경로 중복 쓰기 방지)
     if not livy_status:
-        raise AirflowFailException(f"Livy 배치 제출 실패 또는 RUNNING 상태 미달: {batch_name}")
+        raise AirflowException(f"Livy 배치 제출 실패 또는 RUNNING 상태 미달: {batch_name}")
 
     # Livy 서버에 배치가 등록되기까지 약간의 지연이 있어 대기 후 조회
-    time.sleep(5)
+    time.sleep(livy_register_wait_seconds)
     try:
         (livy_batch_id, livy_state) = get_livy_batch_id_by_name(batch_name, livy_cluster)
     except Exception as e:
@@ -274,12 +324,17 @@ def check_new_file_task(metadata, cutoff_time):
 
     cutoff = datetime.fromisoformat(cutoff_time) - timedelta(minutes=1)
 
-    result = subprocess.run(["hdfs", "dfs", "-ls", "-R", base_target_path], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise AirflowFailException(f"source 경로 조회 실패: {result.stderr}")
+    # -ls -d: 날짜 디렉토리 자신 (파티션이 날짜 하나뿐인 테이블은 파일이 이 디렉토리에 바로 쌓인다)
+    # -ls -R: 하위 디렉토리 (2단 파티션)
+    listing = []
+    for ls_args in (["-ls", "-d"], ["-ls", "-R"]):
+        result = _hdfs(*ls_args, base_target_path)
+        if result.returncode != 0:
+            raise AirflowException(f"source 경로 조회 실패 (retry 대상): {result.stderr}")
+        listing.extend(result.stdout.splitlines())
 
     detected = None
-    for line in result.stdout.splitlines():
+    for line in listing:
         if not line.startswith("d"):
             continue
         parts = line.split()
@@ -307,22 +362,9 @@ def compare_file_stats_task(metadata):
     part1_column = metadata['partition_cols'][0]
     target_date = metadata['target_date']
 
-    before_stats = {}
-    try:
-        result = subprocess.run(["hdfs", "dfs", "-count", f"{save_path}/{part1_column}={target_date}"], capture_output=True, text=True)
-        parts = result.stdout.strip().split()
-        before_stats[target_date] = {"file_cnt": int(parts[1]), "size_bytes": int(parts[2])}
-    except Exception as e:
-        log.info(f"before 파일 통계 측정 실패: {e}")
-
-    after_stats = {}
-
-    try:
-        result = subprocess.run(["hdfs", "dfs", "-count", f"{temp_path}/{part1_column}={target_date}"], capture_output=True, text=True)
-        parts = result.stdout.strip().split()
-        after_stats[target_date] = {"file_cnt": int(parts[1]), "size_bytes": int(parts[2])}
-    except Exception as e:
-        log.info(f"after 파일 통계 측정 실패: {e}")
+    # 단일 날짜 경로이므로 결과는 최대 1건
+    before = next(iter(_hdfs_count(f"{save_path}/{part1_column}={target_date}").values()), None)
+    after = next(iter(_hdfs_count(f"{temp_path}/{part1_column}={target_date}").values()), None)
 
     def size_format(size_bytes: int):
         for unit in ["B", "KB", "MB", "GB"]:
@@ -331,8 +373,6 @@ def compare_file_stats_task(metadata):
             size_bytes /= 1024
         return f"{size_bytes:.2f} TB"
 
-    before = before_stats.get(target_date)
-    after = after_stats.get(target_date)
     if not before or not after or before['file_cnt'] == 0 or before['size_bytes'] == 0:
         log.warning(f"파일 통계가 없어 비교를 건너뜁니다: before={before}, after={after}")
         return
@@ -358,16 +398,11 @@ def get_partitions_task(metadata):
     manifest_path = f"{metadata['temp_path']}/manifest/*.json"
 
     try:
-        manifest_json = subprocess.run(
-            ["hdfs", "dfs", "-cat", manifest_path],
-            capture_output=True,
-            text=True,
-            check=True
-        )
+        manifest_json = _hdfs("-cat", manifest_path, check=True)
     except subprocess.CalledProcessError as e:
-        raise AirflowFailException(f"manifest HDFS 읽기 실패: {e.stderr}")
+        raise AirflowException(f"manifest HDFS 읽기 실패 (retry 대상): {e.stderr}")
     except Exception as e:
-        raise AirflowFailException(f"manifest 읽기 실패: {e}")
+        raise AirflowException(f"manifest 읽기 실패 (retry 대상): {e}")
 
     try:
         partition_list = [json.loads(line) for line in manifest_json.stdout.splitlines() if line.strip()]
@@ -398,27 +433,27 @@ def swap_refresh_task(cluster_list, partition_list, metadata):
     backup_target_path = f"{backup_path}/{part1_column}={target_date}"
 
     # retry 시 swap이 이미 완료된 경우 refresh 단계로 바로 진행
-    temp_exists = subprocess.run(["hdfs", "dfs", "-test", "-e", temp_target_path]).returncode == 0
+    temp_exists = _hdfs("-test", "-e", temp_target_path).returncode == 0
 
     if not temp_exists:
-        log.info(f"Data Swap 이미 완료. Refresh로 넘어갑니다.")
+        log.info("Data Swap 이미 완료. Refresh로 넘어갑니다.")
     else:
         try:
-            subprocess.run(["hdfs", "dfs", "-mkdir", "-p", backup_path], check=True, capture_output=True, text=True)
+            _hdfs("-mkdir", "-p", backup_path, check=True)
         except subprocess.CalledProcessError as e:
             raise AirflowFailException(f"backup 디렉토리 생성 실패: {e.stderr}")
 
         try:
-            subprocess.run(["hdfs", "dfs", "-mv", base_target_path, backup_path], check=True, capture_output=True, text=True)
+            _hdfs("-mv", base_target_path, backup_path, check=True)
         except subprocess.CalledProcessError as e:
             raise AirflowFailException(f"base→backup 이동 실패: {e.stderr}")
 
         try:
-            subprocess.run(["hdfs", "dfs", "-mv", temp_target_path, base_path], check=True, capture_output=True, text=True)
+            _hdfs("-mv", temp_target_path, base_path, check=True)
         except subprocess.CalledProcessError as e:
             log.error(f"temp→base 이동 실패, 롤백 시도: {e.stderr}")
             try:
-                subprocess.run(["hdfs", "dfs", "-mv", backup_target_path, base_path], check=True, capture_output=True, text=True)
+                _hdfs("-mv", backup_target_path, base_path, check=True)
                 log.info(f"롤백 완료: {backup_target_path} -> {base_path}")
             except subprocess.CalledProcessError as rollback_e:
                 log.warning(
@@ -444,24 +479,21 @@ def swap_refresh_task(cluster_list, partition_list, metadata):
         end_point = '/api/partition/refresh'
         url = hook.url_from_endpoint(end_point)
         failed_partitions = []
-        max_retries = 3
-
         for partition_dict in partition_list:
-            spec_items = [f"{key}='{value}'" for key, value in partition_dict.items()]
-            partition_spec = ",".join(spec_items)
+            partition_spec = _partition_spec(partition_dict)
             params={"dbName": db_name, "tableName": f'{table_name}_t', "partitionName": partition_spec}
 
-            for attempt in range(1, max_retries + 1):
+            for attempt in range(1, refresh_api_retries + 1):
                 try:
-                    response = session.get(url, params=params, timeout=60)
+                    response = session.get(url, params=params, timeout=refresh_api_timeout_seconds)
                     response.raise_for_status()
                     break
                 except Exception as api_e:
-                    log.warning(f"[{cluster}][API] partition refresh attempt {attempt}/{max_retries} failed: {api_e}")
-                    if attempt < max_retries:
-                        time.sleep(5)
+                    log.warning(f"[{cluster}][API] partition refresh attempt {attempt}/{refresh_api_retries} failed: {api_e}")
+                    if attempt < refresh_api_retries:
+                        time.sleep(refresh_api_retry_sleep_seconds)
             else:
-                log.warning(f"[{cluster}] API {max_retries}회 실패 -> fallback 대상")
+                log.warning(f"[{cluster}] API {refresh_api_retries}회 실패 -> fallback 대상")
                 failed_partitions.append(partition_spec)
         
         return failed_partitions
@@ -479,17 +511,16 @@ def swap_refresh_task(cluster_list, partition_list, metadata):
 
     
     def _count(cluster:str):
-        max_retries = 3
-        for attempt in range(1, max_retries + 1):
+        count_query = f"select count(*) from {db_name}.{table_name}_t where {part1_column} = '{target_date}'"
+        for attempt in range(1, count_retries + 1):
             try:
-                count_query = f"select count(*) from {db_name}.{table_name}_t where {part1_column} = '{target_date}'"
                 result_df = impala_query(count_query, cluster, True)
                 count = int(result_df.iloc[0, 0])
                 return count
             except Exception as count_e:
-                log.warning(f"[{cluster}] count query attempt {attempt}/{max_retries} failed: {count_e}")
-                if attempt < max_retries:
-                    time.sleep(30)
+                log.warning(f"[{cluster}] count query attempt {attempt}/{count_retries} failed: {count_e}")
+                if attempt < count_retries:
+                    time.sleep(count_retry_sleep_seconds)
                 else:
                     log.error(f"[{cluster}] {target_date} 모든 Count 시도가 실패했습니다.")
         return None
@@ -513,9 +544,7 @@ def swap_refresh_task(cluster_list, partition_list, metadata):
                 except Exception as e:
                     log.error(f"[{cluster}] API Refresh 예외 발생: {e}")
                     log.error(f"[{cluster}] 전체 Partition을 Impala Connection으로 시도 합니다.")
-                    failed_partitions_map[cluster] = [
-                        ",".join(f"{key}='{value}'" for key, value in partition_dict.items()) for partition_dict in partition_list
-                    ]
+                    failed_partitions_map[cluster] = [_partition_spec(partition_dict) for partition_dict in partition_list]
     finally:
         for _, session in prepared.values():
             session.close()
@@ -565,7 +594,7 @@ def swap_refresh_task(cluster_list, partition_list, metadata):
 def table_group(table_config, refresh_flags):
     metadata = get_metadata_task(table_config)
     cluster_list = impala_health_check_task(metadata, refresh_flags)
-    log_before = log_before_count_task.override(task_id="count_before")(metadata)
+    log_before = log_before_count_task.override(task_id="count_before")(metadata, cluster_list)
     livy_job = livy_task(metadata)
     check_new_file = check_new_file_task(metadata, log_before)
     compare_file_stats = compare_file_stats_task(metadata)
@@ -592,7 +621,7 @@ def create_daily_dag(dag_id, config_variable, schedule):
     )
     def daily_merge_dag():
         refresh_flags_dict = load_refresh_flags_task()
-        table_config_list = Variable.get(config_variable, deserialize_json=True, default_var=[])
+        table_config_list = Variable.get(config_variable, deserialize_json=True, default=[])
 
         # Variable이 비어있으면 태스크 없이 DAG만 생성됨 (정상 동작)
         for table_config in table_config_list:

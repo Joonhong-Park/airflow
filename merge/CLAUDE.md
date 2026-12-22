@@ -19,7 +19,7 @@
 | 상수 | 값 | 용도 |
 |---|---|---|
 | `pg_conn_id` | `postgres_db` | `table_meta`, `merge_log` |
-| `base_impala_cluster` | `cluster1` | before count 조회 |
+| `base_impala_cluster` | `cluster1` | before count 우선 조회 클러스터 |
 | `livy_cluster` | `cluster2` | Livy 배치 제출/조회 connection |
 | `livy_queue` | `impalaetl` | YARN 큐 |
 | `impala_refresh_variable` | `impala_refresh_flags` | 클러스터별 refresh 여부 |
@@ -27,6 +27,12 @@
 | `merge_workspace_path` | `hdfs://path1.com/impala/merge` | temp/backup 루트 |
 | `DOMAIN_PATH_MAP` | `path1`~`path3` | domain → HDFS base URL |
 | `retry_count` / `retry_delay_seconds` | `3` / `60` | 태스크 공통 retry |
+| `refresh_api_retries` / `refresh_api_retry_sleep_seconds` / `refresh_api_timeout_seconds` | `3` / `5` / `60` | refresh API 파티션당 재시도·간격·timeout |
+| `count_retries` / `count_retry_sleep_seconds` | `3` / `30` | 클러스터별 after count 재시도·간격 |
+| `livy_register_wait_seconds` | `5` | Livy 배치 제출 후 등록 대기 |
+
+모듈 헬퍼(두 파일 동일): `_hdfs(*args, check=False)`(hdfs dfs 실행), `_hdfs_count(path)`(`-count` 결과 파싱,
+실패 시 빈 dict), `_partition_spec(dict)`(Impala partition spec 문자열). HDFS 호출은 이 헬퍼를 통해서 한다.
 
 ## DAG 설정
 
@@ -54,8 +60,10 @@ load_refresh_flags_task
 
 - `get_metadata_task`: `table_meta`에서 `db_name, table_name, save_path, partitions, domain` 조회 후 경로·날짜 계산.
   `data_interval_end=None` 기본값이 있어야 context 주입이 동작한다.
-- `impala_health_check_task`: flag가 true인 클러스터마다 `show tables in {db} like '{table}_t'`. 하나라도 실패하면 fail.
-- before count
+- `impala_health_check_task`: flag가 true인 클러스터마다 `show tables in {db} like '{table}_t'`.
+  테이블 없음 → 즉시 fail, 연결 실패 → retry, true인 클러스터가 없으면 fail. 통과한 클러스터 목록을 반환한다.
+- before count: health check를 통과한 클러스터 목록을 받아, `cluster1`이 있으면 `cluster1`, 없으면 첫번째
+  클러스터에서 조회한다 (flag=false 클러스터는 사용하지 않음). 연결 실패와 `merge_log` 기록 실패는 retry.
   - daily(`count_before`): 단일 날짜 `count(*)`. `None`/빈 결과 → fail, `0` → skip(이후 전체 skip).
     시작 시각을 cutoff_time으로 반환한다.
   - monthly(`log_before_count_task`): 월 범위 `GROUP BY` 날짜별 count를 bulk upsert. 결과 없음 → skip.
@@ -63,8 +71,9 @@ load_refresh_flags_task
 - `livy_task`: 배치명 `Small-file-merge-{daily|monthly}-{table_name}_{YYYYmmdd_HHMMSS}`로 제출 →
   이름으로 batch id 조회 → `wait()` → `SUCCESS`가 아니면 fail.
   리소스: driver 10G/4core, executor 10G/5core × 10, `int96RebaseMode*=LEGACY`, AQE on.
-- `check_new_file_task` (daily 전용): `hdfs dfs -ls -R {base}/{part1}={date}`에서 cutoff_time − 1분 이후
-  mtime을 가진 하위 디렉토리가 있으면 fail (swap 시 신규 데이터가 backup으로 밀려나는 것을 방지).
+- `check_new_file_task` (daily 전용): `hdfs dfs -ls -d`(날짜 디렉토리 자신)와 `hdfs dfs -ls -R`(하위 디렉토리)
+  결과에서 cutoff_time − 1분 이후 mtime을 가진 디렉토리가 있으면 즉시 fail (swap 시 신규 데이터가 backup으로
+  밀려나는 것을 방지). 날짜 파티션만 있는 테이블도 감지된다. HDFS 조회 실패는 retry.
 - `compare_file_stats_task`: `hdfs dfs -count`로 base/temp의 파일 수·크기를 비교해 로그만 남긴다.
   통계를 얻지 못하면 경고 후 넘어간다 (병합을 막지 않음).
 - `get_partitions_task`: `{temp_path}/manifest/*.json`을 읽는다. daily는 파티션 목록, monthly는
@@ -86,7 +95,12 @@ load_refresh_flags_task
 ## retry 정책
 
 - `swap_refresh_task`를 제외한 모든 태스크: `retries=3`, `retry_delay=60s`.
-- `AirflowFailException`은 retry를 건너뛰고 즉시 fail한다. retry가 필요한 오류는 다른 예외로 올려야 한다.
+- 일시적 장애는 `AirflowException`으로 올려 retry한다: Impala 연결 실패, `merge_log` 기록 실패,
+  Livy 제출 실패/RUNNING 미도달(wrapper가 배치를 kill하므로 재제출 안전), HDFS 조회·manifest 읽기 실패.
+- 다시 해도 결과가 같은 오류는 `AirflowFailException`으로 즉시 fail한다: Variable/`table_meta`/domain/설정 키
+  오류, 테이블 없음, active 클러스터 없음, 신규 파일 감지, manifest 비어 있음·파싱 실패.
+- Livy 제출 이후 단계(batch id/객체 조회 실패, Spark 최종 상태 ≠ `SUCCESS`)는 retry하지 않는다.
+  Spark가 이미 실행 중일 수 있어 재제출하면 같은 temp 경로에 중복으로 쓰게 된다.
 - `swap_refresh_task`는 retry 없음. 재실행은 운영자가 clear한다.
 
 ## HDFS 경로
