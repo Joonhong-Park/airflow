@@ -1,23 +1,27 @@
-import json, logging, pendulum, time, subprocess
+import json
+import logging
+import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import timedelta, datetime
-from typing import Dict, List
+from datetime import datetime, timedelta
+
+import pendulum
+from airflow.exceptions import AirflowException, AirflowFailException, AirflowSkipException
+from airflow.providers.http.hooks.http import HttpHook
+from airflow.sdk import Variable, WeightRule, dag, task, task_group
+from livy import SessionState
 from requests import Session
 
-from airflow.sdk import dag, task, task_group, WeightRule, Variable
-from airflow.providers.http.hooks.http import HttpHook
-from airflow.exceptions import AirflowFailException, AirflowException, AirflowSkipException
-from livy import SessionState
-
-from common.postgres_wrapper import postgres_query
-from common.impyla_wrapper import impala_query
-from common.livy_wrapper import create_livy_batch, get_livy_batch_id_by_name, get_livy_batch_by_id
 from common.alarm_wrapper import send_alarm
+from common.impyla_wrapper import impala_query
+from common.livy_wrapper import create_livy_batch, get_livy_batch_by_id, get_livy_batch_id_by_name
+from common.postgres_wrapper import postgres_query
 
 log = logging.getLogger(__name__)
 
+
 def dag_failure_alarm(context):
-    dag_id = context['dag'].dag_id
+    dag_id = context["dag"].dag_id
     message = f"{dag_id} 작업에 실패하였습니다."
     send_alarm(context, message=message)
 
@@ -31,7 +35,6 @@ merge_pyspark_script = "hdfs://path1.com/impala/merge/script_small_files_merge.p
 merge_workspace_path = "hdfs://path1.com/impala/merge"
 
 
-# 도메인별 HDFS base URL. 도메인 추가 시 여기에만 추가하면 된다.
 DOMAIN_PATH_MAP = {
     "path1": "hdfs://path1.com/impala",
     "path2": "hdfs://path2.com/impala",
@@ -41,13 +44,12 @@ DOMAIN_PATH_MAP = {
 retry_count = 3
 retry_delay_seconds = 60
 
-# swap_refresh_task / livy_task 내부 재시도 설정
-refresh_api_retries = 3              # partition refresh API 파티션당 시도 횟수
-refresh_api_retry_sleep_seconds = 5  # refresh API 재시도 간격
-refresh_api_timeout_seconds = 60     # refresh API 요청 timeout
-count_retries = 3                    # 클러스터별 after count 시도 횟수
-count_retry_sleep_seconds = 30       # after count 재시도 간격
-livy_register_wait_seconds = 5       # Livy 배치 등록 지연 대기
+refresh_api_retries = 3
+refresh_api_retry_sleep_seconds = 5
+refresh_api_timeout_seconds = 60
+count_retries = 3
+count_retry_sleep_seconds = 30
+livy_register_wait_seconds = 5
 
 
 def _hdfs(*args, check=False):
@@ -88,12 +90,12 @@ def load_refresh_flags_task():
     except Exception as e:
         raise AirflowFailException(f"Variable '{impala_refresh_variable}' 로드 실패: {e}")
 
-    result = {item['cluster']: item['flag'] for item in refresh_flags}
-    
+    result = {item["cluster"]: item["flag"] for item in refresh_flags}
+
     active = [cluster for cluster, flag in result.items() if flag]
     inactive = [cluster for cluster, flag in result.items() if not flag]
     log.info(f"refresh 대상 클러스터: {active}")
-    
+
     if inactive:
         log.info(f"refresh 비활성 클러스터 (skip): {inactive}")
 
@@ -101,8 +103,8 @@ def load_refresh_flags_task():
 
 
 @task(retries=retry_count, retry_delay=timedelta(seconds=retry_delay_seconds))
-def get_metadata_task(table_config: Dict, data_interval_end=None):
-    table_id = table_config['table_id']
+def get_metadata_task(table_config: dict, data_interval_end=None):
+    table_id = table_config["table_id"]
 
     query = f"""select db_name, table_name, save_path, partitions, domain
     from table_meta where table_id = {table_id}"""
@@ -116,37 +118,36 @@ def get_metadata_task(table_config: Dict, data_interval_end=None):
     db_name = row[0].lower()
     table_name = row[1].lower()
     save_path = row[2]
-    partition_cols = [p.strip() for p in row[3].split(',')]
+    partition_cols = [p.strip() for p in row[3].split(",")]
     domain = row[4]
 
     domain_path = DOMAIN_PATH_MAP.get(domain)
     if not domain_path:
-        raise AirflowFailException(f'not support domain: {domain}')
+        raise AirflowFailException(f"not support domain: {domain}")
 
     save_full_path = f"{domain_path}{save_path}/{table_name}"
     temp_full_path = f"{merge_workspace_path}/temp/{table_name}"
     backup_full_path = f"{merge_workspace_path}/backup/{table_name}"
 
-    # data_interval_end 기준으로 KST 변환 후 days_ago만큼 빼서 target_date 계산
-    run_date = data_interval_end.in_timezone('Asia/Seoul')
-    days_ago = table_config.get('days_ago')
-    
+    run_date = data_interval_end.in_timezone("Asia/Seoul")
+    days_ago = table_config.get("days_ago")
+
     if days_ago is None:
         raise AirflowFailException(f"table_config에 'days_ago' 키가 없습니다. (table_id={table_id})")
-    
+
     target_date = run_date.subtract(days=days_ago).to_date_string()
 
     metadata = {
-        'table_id': table_id,
-        'db_name': db_name,
-        'table_name': table_name,
-        'partition_cols': partition_cols,   # 최대 2개, 첫번째는 항상 날짜 컬럼
-        'save_path': save_full_path,
-        'temp_path': temp_full_path,
-        'backup_path': backup_full_path,
-        'target_date': target_date,
-        'sort_columns': table_config.get('sort_columns'),
-        'compression': table_config.get('compression', 'snappy')
+        "table_id": table_id,
+        "db_name": db_name,
+        "table_name": table_name,
+        "partition_cols": partition_cols,  # 최대 2개, 첫번째는 항상 날짜 컬럼
+        "save_path": save_full_path,
+        "temp_path": temp_full_path,
+        "backup_path": backup_full_path,
+        "target_date": target_date,
+        "sort_columns": table_config.get("sort_columns"),
+        "compression": table_config.get("compression", "snappy")
     }
 
     log.info(f"작업에 사용될 metadata: {metadata}")
@@ -156,8 +157,8 @@ def get_metadata_task(table_config: Dict, data_interval_end=None):
 
 @task(retries=retry_count, retry_delay=timedelta(seconds=retry_delay_seconds))
 def impala_health_check_task(metadata, refresh_flags):
-    db_name = metadata['db_name']
-    table_name = metadata['table_name']
+    db_name = metadata["db_name"]
+    table_name = metadata["table_name"]
 
     query = f"show tables in {db_name} like '{table_name}_t'"
 
@@ -193,15 +194,13 @@ def impala_health_check_task(metadata, refresh_flags):
 
 @task(retries=retry_count, retry_delay=timedelta(seconds=retry_delay_seconds))
 def log_before_count_task(metadata, cluster_list):
-    table_id = metadata['table_id']
-    db_name = metadata['db_name']
-    table_name = metadata['table_name']
-    part1_column = metadata['partition_cols'][0]
-    target_date = metadata['target_date']
+    table_id = metadata["table_id"]
+    db_name = metadata["db_name"]
+    table_name = metadata["table_name"]
+    part1_column = metadata["partition_cols"][0]
+    target_date = metadata["target_date"]
     cutoff_time = datetime.now().isoformat()
 
-    # health check를 통과한(flag=true) 클러스터 중에서 count 조회 클러스터를 고른다.
-    # base_impala_cluster가 포함되어 있으면 우선 사용하고, 없으면 첫번째 클러스터를 사용한다.
     count_cluster = base_impala_cluster if base_impala_cluster in cluster_list else cluster_list[0]
     log.info(f"before count 조회 클러스터: {count_cluster}")
 
@@ -214,7 +213,6 @@ def log_before_count_task(metadata, cluster_list):
             f"Impala 연결 오류로 count 조회 실패:[{count_cluster}] {db_name}.{table_name}_t / {target_date}"
         )
 
-    # empty: count(*) 는 항상 1행을 반환해야 하므로 비어있으면 비정상
     if result_df.empty:
         raise AirflowFailException(
             f"count 쿼리 결과가 비어있습니다:[{count_cluster}] {db_name}.{table_name}_t / {target_date}"
@@ -222,7 +220,6 @@ def log_before_count_task(metadata, cluster_list):
 
     count = int(result_df.iloc[0, 0])
 
-    # count == 0: 해당 날짜에 데이터 없음 → 병합 대상 없으므로 이후 태스크 skip
     if count == 0:
         raise AirflowSkipException(
             f"count = 0. 병합 대상 데이터 없음으로 skip 처리: {db_name}.{table_name}_t / {target_date}"
@@ -237,30 +234,35 @@ def log_before_count_task(metadata, cluster_list):
     try:
         postgres_query(pg_conn_id, insert_query, commit=True)
     except Exception as e:
-        raise AirflowException(f"merge_log before_count 기록 실패 (table_id={table_id}, target_date={target_date}): {e}")
+        raise AirflowException(
+            f"merge_log before_count 기록 실패 (table_id={table_id}, target_date={target_date}): {e}"
+        )
 
-    log.info(f"merge_log before_count 기록 완료 | table_id: {table_id} | target_date: {target_date} | before_count: {count}")
+    log.info(
+        f"merge_log before_count 기록 완료 | table_id: {table_id} | "
+        f"target_date: {target_date} | before_count: {count}"
+    )
 
     return cutoff_time
 
 
 @task(retries=retry_count, retry_delay=timedelta(seconds=retry_delay_seconds))
 def livy_task(metadata):
-    table_name = metadata['table_name']
-    sort_columns = metadata.get('sort_columns')
-    job_execution_time = pendulum.now('Asia/Seoul').strftime('%Y%m%d_%H%M%S')
+    table_name = metadata["table_name"]
+    sort_columns = metadata.get("sort_columns")
+    job_execution_time = pendulum.now("Asia/Seoul").strftime("%Y%m%d_%H%M%S")
     batch_name = f"Small-file-merge-daily-{table_name}_{job_execution_time}"
     spark_args = [
-        "--save-path", metadata['save_path'],
-        "--temp-path", metadata['temp_path'],
-        "--start-date", metadata['target_date'],
-        "--end-date", metadata['target_date'],
-        "--partition-cols", ','.join(metadata['partition_cols']),
-        "--compression", metadata['compression']
+        "--save-path", metadata["save_path"],
+        "--temp-path", metadata["temp_path"],
+        "--start-date", metadata["target_date"],
+        "--end-date", metadata["target_date"],
+        "--partition-cols", ",".join(metadata["partition_cols"]),
+        "--compression", metadata["compression"]
     ]
 
     if sort_columns:
-        spark_args.extend(['--sort-columns', sort_columns])
+        spark_args.extend(["--sort-columns", sort_columns])
 
     log.info(f"Livy 배치 제출 시작 | batch_name: {batch_name} | args: {spark_args}")
 
@@ -269,9 +271,9 @@ def livy_task(metadata):
         file=merge_pyspark_script,
         cluster=livy_cluster,
         args=spark_args,
-        driver_memory='10G',
+        driver_memory="10G",
         driver_cores=4,
-        executor_memory='10G',
+        executor_memory="10G",
         executor_cores=5,
         num_executors=10,
         queue=livy_queue,
@@ -316,9 +318,9 @@ def livy_task(metadata):
 
 @task(retries=retry_count, retry_delay=timedelta(seconds=retry_delay_seconds))
 def check_new_file_task(metadata, cutoff_time):
-    base_path = metadata['save_path']
-    part1_column = metadata['partition_cols'][0]
-    target_date = metadata['target_date']
+    base_path = metadata["save_path"]
+    part1_column = metadata["partition_cols"][0]
+    target_date = metadata["target_date"]
 
     base_target_path = f"{base_path}/{part1_column}={target_date}"
 
@@ -357,10 +359,10 @@ def check_new_file_task(metadata, cutoff_time):
 
 @task(retries=retry_count, retry_delay=timedelta(seconds=retry_delay_seconds))
 def compare_file_stats_task(metadata):
-    save_path = metadata['save_path']
-    temp_path = metadata['temp_path']
-    part1_column = metadata['partition_cols'][0]
-    target_date = metadata['target_date']
+    save_path = metadata["save_path"]
+    temp_path = metadata["temp_path"]
+    part1_column = metadata["partition_cols"][0]
+    target_date = metadata["target_date"]
 
     # 단일 날짜 경로이므로 결과는 최대 1건
     before = next(iter(_hdfs_count(f"{save_path}/{part1_column}={target_date}").values()), None)
@@ -373,24 +375,24 @@ def compare_file_stats_task(metadata):
             size_bytes /= 1024
         return f"{size_bytes:.2f} TB"
 
-    if not before or not after or before['file_cnt'] == 0 or before['size_bytes'] == 0:
+    if not before or not after or before["file_cnt"] == 0 or before["size_bytes"] == 0:
         log.warning(f"파일 통계가 없어 비교를 건너뜁니다: before={before}, after={after}")
         return
 
-    cnt_rate = (1 - after['file_cnt'] / before['file_cnt']) * 100
-    size_rate = (1 - after['size_bytes'] / before['size_bytes']) * 100
+    cnt_rate = (1 - after["file_cnt"] / before["file_cnt"]) * 100
+    size_rate = (1 - after["size_bytes"] / before["size_bytes"]) * 100
 
     lines = [
         "",
         f"[ Merge 전후 파일 비교 ] {metadata['db_name']}.{metadata['table_name']}",
         "partition | before count | after count | before size | after size",
-        f"{part1_column}={target_date} | {before['file_cnt']:,} | {after['file_cnt']:,} | {size_format(before['size_bytes'])} | {size_format(after['size_bytes'])}",
+        f"{part1_column}={target_date} | {before['file_cnt']:,} | {after['file_cnt']:,} | "
+        f"{size_format(before['size_bytes'])} | {size_format(after['size_bytes'])}",
         f"파일 감소율: {cnt_rate:.1f}% | 사이즈 감소율: {size_rate:.1f}%",
         ""
     ]
 
     log.info("\n".join(lines))
-
 
 
 @task(retries=retry_count, retry_delay=timedelta(seconds=retry_delay_seconds))
@@ -419,14 +421,14 @@ def get_partitions_task(metadata):
 
 @task
 def swap_refresh_task(cluster_list, partition_list, metadata):
-    base_path = metadata['save_path']
-    temp_path = metadata['temp_path']
-    backup_path = metadata['backup_path']
-    db_name = metadata['db_name']
-    table_id = metadata['table_id']
-    table_name = metadata['table_name']
-    part1_column = metadata['partition_cols'][0]
-    target_date = metadata['target_date']
+    base_path = metadata["save_path"]
+    temp_path = metadata["temp_path"]
+    backup_path = metadata["backup_path"]
+    db_name = metadata["db_name"]
+    table_id = metadata["table_id"]
+    table_name = metadata["table_name"]
+    part1_column = metadata["partition_cols"][0]
+    target_date = metadata["target_date"]
 
     temp_target_path = f"{temp_path}/{part1_column}={target_date}"
     base_target_path = f"{base_path}/{part1_column}={target_date}"
@@ -465,23 +467,21 @@ def swap_refresh_task(cluster_list, partition_list, metadata):
 
         log.info(f"hdfs swap complete: {base_target_path} -> {backup_path}, {temp_target_path} -> {base_path}")
 
-
-    def _prepare_sessions(cluster_list: List):
+    def _prepare_sessions(cluster_list: list):
         prepared = {}
         for cluster in cluster_list:
-            hook = HttpHook(method='GET', http_conn_id=f'http_{cluster}_impala')
+            hook = HttpHook(method="GET", http_conn_id=f"http_{cluster}_impala")
             session = hook.get_conn()
             prepared[cluster] = (hook, session)
         return prepared
 
-
-    def _refresh_partition(cluster:str, hook:HttpHook, session:Session):
-        end_point = '/api/partition/refresh'
+    def _refresh_partition(cluster: str, hook: HttpHook, session: Session):
+        end_point = "/api/partition/refresh"
         url = hook.url_from_endpoint(end_point)
         failed_partitions = []
         for partition_dict in partition_list:
             partition_spec = _partition_spec(partition_dict)
-            params={"dbName": db_name, "tableName": f'{table_name}_t', "partitionName": partition_spec}
+            params = {"dbName": db_name, "tableName": f"{table_name}_t", "partitionName": partition_spec}
 
             for attempt in range(1, refresh_api_retries + 1):
                 try:
@@ -489,17 +489,18 @@ def swap_refresh_task(cluster_list, partition_list, metadata):
                     response.raise_for_status()
                     break
                 except Exception as api_e:
-                    log.warning(f"[{cluster}][API] partition refresh attempt {attempt}/{refresh_api_retries} failed: {api_e}")
+                    log.warning(
+                        f"[{cluster}][API] partition refresh attempt {attempt}/{refresh_api_retries} failed: {api_e}"
+                    )
                     if attempt < refresh_api_retries:
                         time.sleep(refresh_api_retry_sleep_seconds)
             else:
                 log.warning(f"[{cluster}] API {refresh_api_retries}회 실패 -> fallback 대상")
                 failed_partitions.append(partition_spec)
-        
+
         return failed_partitions
 
-
-    def _fallback_refresh(cluster:str, failed_partitions:list):
+    def _fallback_refresh(cluster: str, failed_partitions: list):
         for partition_spec in failed_partitions:
             try:
                 impala_query(f"refresh {db_name}.{table_name}_t partition ({partition_spec})", cluster)
@@ -509,8 +510,7 @@ def swap_refresh_task(cluster_list, partition_list, metadata):
                 return False
         return True
 
-    
-    def _count(cluster:str):
+    def _count(cluster: str):
         count_query = f"select count(*) from {db_name}.{table_name}_t where {part1_column} = '{target_date}'"
         for attempt in range(1, count_retries + 1):
             try:
@@ -525,13 +525,11 @@ def swap_refresh_task(cluster_list, partition_list, metadata):
                     log.error(f"[{cluster}] {target_date} 모든 Count 시도가 실패했습니다.")
         return None
 
-    # 준비: 클러스터별 Session 생성
     prepared = _prepare_sessions(cluster_list)
 
     failed_clusters = []
     failed_partitions_map = {}
 
-    # 1단계: API로 병렬 Refresh
     try:
         with ThreadPoolExecutor(max_workers=len(cluster_list)) as executor:
             future_map = {
@@ -544,12 +542,14 @@ def swap_refresh_task(cluster_list, partition_list, metadata):
                 except Exception as e:
                     log.error(f"[{cluster}] API Refresh 예외 발생: {e}")
                     log.error(f"[{cluster}] 전체 Partition을 Impala Connection으로 시도 합니다.")
-                    failed_partitions_map[cluster] = [_partition_spec(partition_dict) for partition_dict in partition_list]
+                    failed_partitions_map[cluster] = [
+                        _partition_spec(partition_dict) for partition_dict in partition_list
+                    ]
     finally:
         for _, session in prepared.values():
             session.close()
 
-    # 2단계: API 실패 클러스터만 메인 스레드에서 순차 Fallback
+    # API 실패 클러스터만 메인 스레드에서 순차 Fallback
     for cluster in cluster_list:
         failed_partitions = failed_partitions_map.get(cluster)
         if failed_partitions and not _fallback_refresh(cluster, failed_partitions):
@@ -558,7 +558,6 @@ def swap_refresh_task(cluster_list, partition_list, metadata):
     if failed_clusters:
         raise AirflowFailException(f"다음 클러스터 refresh 실패: {failed_clusters}")
 
-    # 3단계: count
     cluster_count_dict = {}
     count_failed = []
     for cluster in cluster_list:
@@ -571,7 +570,6 @@ def swap_refresh_task(cluster_list, partition_list, metadata):
     if count_failed:
         raise AirflowFailException(f"Count 실패 클러스터: {count_failed}")
 
-    # 4단계: count 검증 후 merge_log 업데이트
     count_list = list(cluster_count_dict.values())
     main_count = count_list[0]
 
@@ -585,9 +583,14 @@ def swap_refresh_task(cluster_list, partition_list, metadata):
     try:
         postgres_query(pg_conn_id, update_query, commit=True)
     except Exception as e:
-        raise AirflowFailException(f"merge_log after_count 업데이트 실패 (table_id={table_id}, target_date={target_date}): {e}")
+        raise AirflowFailException(
+            f"merge_log after_count 업데이트 실패 (table_id={table_id}, target_date={target_date}): {e}"
+        )
 
-    log.info(f"merge_log after_count 업데이트 완료 | table_id: {table_id} | target_date: {target_date} | after_count: {main_count}")
+    log.info(
+        f"merge_log after_count 업데이트 완료 | table_id: {table_id} | "
+        f"target_date: {target_date} | after_count: {main_count}"
+    )
 
 
 @task_group
@@ -608,16 +611,16 @@ def create_daily_dag(dag_id, config_variable, schedule):
     @dag(
         dag_id=dag_id,
         schedule=schedule,
-        start_date=pendulum.datetime(2026, 4, 14, tz='Asia/Seoul'),
+        start_date=pendulum.datetime(2026, 4, 14, tz="Asia/Seoul"),
         catchup=False,
         default_args={
-            'depends_on_past': False,
-            'weight_rule': WeightRule.UPSTREAM,
-            'on_failure_callback': dag_failure_alarm,
+            "depends_on_past": False,
+            "weight_rule": WeightRule.UPSTREAM,
+            "on_failure_callback": dag_failure_alarm,
         },
         max_active_runs=1,
         max_active_tasks=5,
-        tags=["daily","livy","merge"]
+        tags=["daily", "livy", "merge"]
     )
     def daily_merge_dag():
         refresh_flags_dict = load_refresh_flags_task()
@@ -625,16 +628,12 @@ def create_daily_dag(dag_id, config_variable, schedule):
 
         # Variable이 비어있으면 태스크 없이 DAG만 생성됨 (정상 동작)
         for table_config in table_config_list:
-            table_id = table_config['table_id']
+            table_id = table_config["table_id"]
             table_group.override(group_id=f"table_{table_id}")(table_config, refresh_flags_dict)
 
     return daily_merge_dag()
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# DAG 목록
-# 테이블이 많아 실행 시각을 분산할 경우 아래에 한 줄씩 추가한다.
-# 동일 테이블이 여러 Variable에 중복 등록되지 않도록 운영 관리 필요.
-# ─────────────────────────────────────────────────────────────────────────────
-create_daily_dag('Small-File-Merge-Daily-2am', 'daily_table_2am_config', '0 2 * * *')
-create_daily_dag('Small-File-Merge-Daily-3am', 'daily_table_3am_config', '0 3 * * *')
+# 동일 테이블을 여러 Variable에 중복 등록하지 않는다.
+create_daily_dag("Small-File-Merge-Daily-2am", "daily_table_2am_config", "0 2 * * *")
+create_daily_dag("Small-File-Merge-Daily-3am", "daily_table_3am_config", "0 3 * * *")
