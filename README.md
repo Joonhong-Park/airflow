@@ -23,9 +23,10 @@ airflow/
 │   ├── livy_wrapper.py      # Livy 배치 생성/조회/대기
 │   └── postgres_wrapper.py  # PostgreSQL 쿼리 실행
 └── merge/                   # 소파일 병합 DAG
-    ├── merge_daily_dag.py   # 일별 병합 DAG
-    ├── merge_monthly_dag.py # 월별 병합 DAG
-    └── ops_manual.md        # 운영 매뉴얼
+    ├── merge_daily_dag.py             # 일별 병합 DAG
+    ├── merge_monthly_dag.py           # 월별 병합 DAG
+    ├── merge_monthly_parallel_dag.py  # 월별 병합 DAG (동시 실행 제한)
+    └── ops_manual.md                  # 운영 매뉴얼
 ```
 
 ## DAG 목록
@@ -35,6 +36,9 @@ airflow/
 | `Small-File-Merge-Daily-2am` | 일별 | 매일 02:00 | `daily_table_2am_config` |
 | `Small-File-Merge-Daily-3am` | 일별 | 매일 03:00 | `daily_table_3am_config` |
 | `Small-File-Merge-Monthly` | 월별 | 수동 트리거 | `monthly_merge_table_config` |
+| `Small-File-Merge-Monthly-Parallel` | 월별 (Livy 5개, swap/refresh 20개로 제한) | 수동 트리거 | `monthly_merge_table_config` |
+
+두 월별 DAG는 Variable과 temp/backup 경로를 공유하므로 동시에 실행하지 않는다.
 
 ## 문서
 

@@ -9,12 +9,13 @@
 |---|---|
 | `merge_daily_dag.py` | 일별 병합 DAG (`Small-File-Merge-Daily-2am`, `3am`) |
 | `merge_monthly_dag.py` | 월별 병합 DAG (`Small-File-Merge-Monthly`, 수동 트리거 전용) |
+| `merge_monthly_parallel_dag.py` | 동시 실행을 제한한 월별 병합 DAG (`Small-File-Merge-Monthly-Parallel`, 수동 트리거 전용) |
 | `ops_manual.md` | 운영 매뉴얼 |
 
-새 DAG는 각 파일 하단에 `create_daily_dag()` / `create_monthly_dag()` 호출 한 줄을 추가한다.
-두 파일은 서로 import하지 않으며, 상수·태스크 구현이 중복되어 있으므로 한쪽을 고치면 다른 쪽도 확인한다.
+새 DAG는 각 파일 하단에 `create_daily_dag()` / `create_monthly_dag()` / `create_monthly_parallel_dag()` 호출
+한 줄을 추가한다. 세 파일은 서로 import하지 않으며, 상수·태스크 구현이 중복되어 있으므로 한쪽을 고치면 나머지도 확인한다.
 
-## 모듈 상수 (두 파일 동일)
+## 모듈 상수 (세 파일 동일)
 
 | 상수 | 값 | 용도 |
 |---|---|---|
@@ -31,12 +32,14 @@
 | `count_retries` / `count_retry_sleep_seconds` | `3` / `30` | 클러스터별 after count 재시도·간격 |
 | `livy_register_wait_seconds` | `5` | Livy 배치 제출 후 등록 대기 |
 
-모듈 헬퍼(두 파일 동일): `_hdfs(*args, check=False)`(hdfs dfs 실행), `_hdfs_count(path)`(`-count` 결과 파싱,
+`merge_monthly_parallel_dag.py`에만 있는 상수: `livy_max_active`(5), `swap_max_active`(20), `table_label`(매핑 태스크 표시 이름).
+
+모듈 헬퍼(세 파일 동일): `_hdfs(*args, check=False)`(hdfs dfs 실행), `_hdfs_count(path)`(`-count` 결과 파싱,
 실패 시 빈 dict), `_partition_spec(dict)`(Impala partition spec 문자열). HDFS 호출은 이 헬퍼를 통해서 한다.
 
 ## DAG 설정
 
-| | daily | monthly |
+| | daily | monthly, monthly parallel |
 |---|---|---|
 | schedule | `0 2 * * *`, `0 3 * * *` | `None` (수동 트리거) |
 | Variable | `daily_table_{H}am_config` | `monthly_merge_table_config` |
@@ -44,7 +47,7 @@
 | `max_active_tasks` | 5 | 20 |
 
 공통: `catchup=False`, `max_active_runs=1`, `depends_on_past=False`, `weight_rule=UPSTREAM`,
-`on_failure_callback=dag_failure_alarm`. `table_group` 내부는 직렬이므로 `max_active_tasks`가 사실상
+`on_failure_callback=dag_failure_alarm`. daily/monthly는 `table_group` 내부가 직렬이므로 `max_active_tasks`가 사실상
 동시 처리 테이블 수 상한이다. pool은 사용하지 않는다.
 
 ## 태스크 흐름
@@ -57,6 +60,21 @@ load_refresh_flags_task
         monthly: get_metadata_task → impala_health_check_task → log_before_count_task → livy_task
                  → compare_file_stats_task → get_partitions_task → swap_refresh_task[0..N-1]
 ```
+
+monthly parallel은 2단계 구조다. 태스크 내용은 monthly와 같다.
+
+```
+load_refresh_flags_task, load_table_config_task
+    └─ table_group (테이블별 매핑): get_metadata_task → ... → get_partitions_task
+        └─ collect_swap_targets_task → swap_refresh_task ((테이블, 날짜)별 매핑)
+```
+
+- `table_group`을 `.expand()`로 매핑해 모든 테이블이 같은 task_id를 쓴다. 그래야 `max_active_tis_per_dagrun`이 테이블
+  전체에 적용된다 (pool을 쓸 수 없는 환경). 그룹을 테이블별 `override(group_id=...)`로 바꾸면 제한이 풀린다.
+- 매핑된 그룹 안에서는 다시 매핑할 수 없으므로 `swap_refresh_task`는 그룹 밖에 둔다.
+- `load_table_config_task`: 테이블 목록 Variable을 실행 시점에 읽는다 (daily/monthly는 파싱 시점).
+- `collect_swap_targets_task`: `trigger_rule="none_failed"`. 테이블이 하나라도 실패하면 실행되지 않고, skip된 테이블은 제외한다.
+- `map_index_template`이 `op_kwargs`를 읽으므로 그룹 안의 태스크에는 `table_config`, `metadata`를 키워드 인자로 넘긴다.
 
 - `get_metadata_task`: `table_meta`에서 `db_name, table_name, save_path, partitions, domain` 조회 후 경로·날짜 계산.
   `data_interval_end=None` 기본값이 있어야 context 주입이 동작한다.
@@ -82,8 +100,10 @@ load_refresh_flags_task
 
 ## swap_refresh_task
 
-1. temp 날짜 경로가 없으면 swap 완료로 보고 refresh로 진행 (retry 안전성).
+1. `hdfs dfs -ls -d`로 temp 날짜 경로를 확인한다. 경로가 없으면 swap 완료로 보고 refresh로 진행 (retry 안전성),
+   그 밖의 HDFS 오류면 fail (`-test`는 둘을 구분하지 못하므로 쓰지 않는다).
 2. HDFS swap: `base → backup`, `temp → base`. 실패 시 `backup → base` 롤백, 롤백도 실패하면 수동 복구 명령을 로그로 남김.
+   `base → backup`이 실패하면 swap 도중 중단된 경우를 위해 `backup → base` 복구 명령을 로그로 안내한다.
 3. refresh 1단계: 클러스터별 `HttpHook(http_conn_id=f'http_{cluster}_impala')`로
    `GET /api/partition/refresh?dbName=&tableName={table}_t&partitionName=` 병렬 호출, 파티션당 3회(5초 간격).
 4. refresh 2단계: API로 실패한 파티션만 메인 스레드에서 순차로 `impala_query("refresh ...")` fallback.
@@ -114,4 +134,5 @@ load_refresh_flags_task
 - `common/` 아래 파일은 수정하지 않는다.
 - 같은 테이블을 daily/monthly에서 동시에 돌리지 않는다 (temp/backup 경로가 테이블명 기준으로 공유됨).
 - 같은 `table_id`를 여러 Variable에 중복 등록하지 않는다.
-- `DOMAIN_PATH_MAP` 등 중복 상수는 두 파일 모두 수정한다.
+- monthly와 monthly parallel은 Variable과 temp/backup 경로를 공유하므로 동시에 실행하지 않는다.
+- `DOMAIN_PATH_MAP` 등 중복 상수는 세 파일 모두 수정한다.
