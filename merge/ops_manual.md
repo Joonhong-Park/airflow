@@ -91,11 +91,14 @@ Impala(base) count → Spark(Livy)로 병합 → HDFS temp 저장
 | `Small-File-Merge-Daily-2am` | 일별 | 매일 02:00 | `daily_table_2am_config` | 5 |
 | `Small-File-Merge-Daily-3am` | 일별 | 매일 03:00 | `daily_table_3am_config` | 5 |
 | `Small-File-Merge-Monthly` | 월별 | 수동 트리거 | `monthly_merge_table_config` | 20 |
+| `Small-File-Merge-Monthly-Parallel` | 월별 (동시 실행 제한) | 수동 트리거 | `monthly_merge_table_config` | 20 (Livy 5, swap/refresh 20) |
 
 - 모든 DAG: `catchup=False`, `max_active_runs=1` (동일 DAG 중복 실행 방지).
 - 대상 날짜는 실행 시점(`data_interval_end`, KST) 기준으로 계산한다.
 - **월별 DAG 실행 방법**: Airflow UI에서 `Small-File-Merge-Monthly` → Trigger. 트리거 시각 기준
   `months_ago`개월 전 1일~말일이 병합 대상이다. 다른 달을 처리하려면 Variable의 `months_ago`를 조정한다.
+- 두 월별 DAG는 Variable과 temp/backup 경로를 공유하므로 **동시에 실행하지 않는다**. 테이블이 많아 Livy와 refresh
+  동시 실행 수를 제한해야 하면 `Small-File-Merge-Monthly-Parallel`을 사용한다 ([3.1](#31-small-file-merge-monthly-parallel)).
 
 ### 태스크 흐름 (테이블별 `table_{table_id}` 그룹)
 
@@ -110,7 +113,27 @@ Impala(base) count → Spark(Livy)로 병합 → HDFS temp 저장
 | 7 | `get_partitions_task` | `get_partitions_task` |
 | 8 | `swap_refresh_task` | `swap_refresh_task[0..N-1]` (날짜별) |
 
-맨 앞에 DAG 공통 `load_refresh_flags_task`가 실행된다.
+맨 앞에 DAG 공통 `load_refresh_flags_task`가 실행된다. `Small-File-Merge-Monthly-Parallel`은 구조가 다르므로 아래를 참고한다.
+
+### 3.1 Small-File-Merge-Monthly-Parallel
+
+모든 테이블의 병합이 성공한 뒤에 swap/refresh를 시작한다. 테이블별 태스크 내용은 `Small-File-Merge-Monthly`와 같다.
+
+```
+load_refresh_flags_task, load_table_config_task
+  → table_group (테이블마다 1개, Livy 동시 최대 5개)
+      get_metadata → impala_health_check → log_before_count → livy → compare_file_stats → get_partitions
+  → collect_swap_targets_task (모든 테이블이 성공해야 실행. 데이터가 없어 skip된 테이블은 제외)
+  → swap_refresh_task ((테이블, 날짜)마다 1개, 동시 최대 20개): swap → refresh → count
+```
+
+- 동시 실행 수는 `merge_monthly_parallel_dag.py`의 `livy_max_active`, `swap_max_active`로 조정한다. `swap_max_active`를
+  20보다 크게 하려면 DAG의 `max_active_tasks`도 함께 올려야 한다.
+- 태스크 1개는 클러스터마다 refresh 또는 count를 1개만 실행하므로, 클러스터당 동시 요청은 `swap_max_active` 이하이다.
+- 제한은 이 DAG의 실행 1건 기준이다. 같은 시간에 다른 DAG가 돌면 그만큼 더해진다.
+- 한 테이블이라도 병합에 실패하면 전체 swap이 시작되지 않는다. 원인 조치 후 실패한 태스크를 Downstream까지 Clear한다.
+- (테이블 × 날짜) 수는 Airflow `max_map_length`(기본 1024)를 넘을 수 없다. 31일 기준 테이블 33개까지이다.
+- 모든 테이블의 병합 결과가 swap 전까지 temp에 쌓이므로 HDFS 여유 공간을 확인한다.
 
 ---
 
@@ -165,7 +188,8 @@ Impala(base) count → Spark(Livy)로 병합 → HDFS temp 저장
 | `sort_columns` | - | 위와 동일 |
 | `compression` | - | 위와 동일 |
 
-Variable 내용은 DAG 파싱 시점에 읽혀 테이블별 태스크 그룹이 만들어진다.
+Variable 내용은 DAG 파싱 시점에 읽혀 테이블별 태스크 그룹이 만들어진다. `Small-File-Merge-Monthly-Parallel`은 DAG 실행 시
+`load_table_config_task`가 한 번 읽으므로, 실행 중에 Variable을 바꿔도 진행 중인 작업에는 영향이 없다.
 
 ---
 
@@ -230,9 +254,11 @@ create_daily_dag('Small-File-Merge-Daily-4am', 'daily_table_4am_config', '0 4 * 
 create_monthly_dag('Small-File-Merge-Monthly-Etc', 'monthly_merge_table_config_etc', None)
 ```
 
+동시 실행 제한이 필요하면 `merge_monthly_parallel_dag.py`에 `create_monthly_parallel_dag(...)`를 같은 방식으로 추가한다.
+
 ### 6.3 새 도메인 추가
 
-`merge_daily_dag.py`와 `merge_monthly_dag.py` 두 파일의 `DOMAIN_PATH_MAP`을 모두 수정:
+`merge_daily_dag.py`, `merge_monthly_dag.py`, `merge_monthly_parallel_dag.py` 세 파일의 `DOMAIN_PATH_MAP`을 모두 수정:
 
 ```python
 DOMAIN_PATH_MAP = {
@@ -263,6 +289,12 @@ DOMAIN_PATH_MAP = {
 | 원인 | 조치 |
 |---|---|
 | Variable `impala_refresh_flags` 없음 또는 파싱 오류 | Airflow UI에서 Variable 내용 확인 및 수정 |
+
+#### `load_table_config_task` (`Small-File-Merge-Monthly-Parallel`)
+
+| 원인 | 조치 |
+|---|---|
+| Variable `monthly_merge_table_config` JSON 파싱 오류 | Airflow UI에서 Variable 내용 확인 및 수정 후 Clear. Variable이 없거나 비어 있으면 아무 작업 없이 성공한다 |
 
 #### `get_metadata_task`
 
@@ -314,11 +346,18 @@ DOMAIN_PATH_MAP = {
 | manifest 파일 없음 / HDFS 읽기 실패 (자동 retry 후에도 실패) | `livy_task` 성공 여부 확인. `hdfs dfs -ls {temp_path}/manifest/` |
 | manifest JSON 파싱 오류 / 비어 있음 | manifest 파일 내용과 Spark 작업 결과 확인 |
 
+#### `collect_swap_targets_task` (`Small-File-Merge-Monthly-Parallel`)
+
+| 원인 | 조치 |
+|---|---|
+| `upstream_failed` | 병합에 실패한 테이블이 있음. 해당 테이블의 실패 태스크를 조치한 뒤 Downstream까지 Clear |
+
 #### `swap_refresh_task`
 
 | 원인 | 조치 |
 |---|---|
-| `base→backup` 이동 실패 | base/backup 경로 상태 확인 (같은 날짜 backup이 이미 있으면 실패함). [수동 복구 절차](#8-수동-복구-절차-hdfs) 참고 |
+| `temp 경로 확인 실패` | HDFS 조회 오류. 데이터는 이동되지 않은 상태이므로 HDFS 상태 확인 후 Clear |
+| `base→backup` 이동 실패 | base/backup 경로 상태 확인 (같은 날짜 backup이 이미 있으면 실패함). base에 없고 backup에만 있으면 swap 도중 중단된 것이므로 로그의 복구 명령 실행 후 Clear. [수동 복구 절차](#8-수동-복구-절차-hdfs) 참고 |
 | `temp→base` 이동 실패 + 롤백 성공 | 로그의 롤백 완료 메시지 확인 후 원인 분석, Clear |
 | `temp→base` 이동 실패 + 롤백 실패 | **수동 복구 필요**. [수동 복구 절차](#8-수동-복구-절차-hdfs) 참고 |
 | `다음 클러스터 refresh 실패` | API와 Impala 직접 연결 모두 실패. 클러스터 상태 확인 후 Clear |
@@ -355,6 +394,9 @@ REFRESH {db_name}.{table_name}_t PARTITION ({part1}='{date}');
 
 복구 후 Airflow에서 해당 태스크를 **Clear**하여 재실행한다.
 
+**swap 도중 태스크가 중단된 경우** (base에 없고 backup과 temp에 있음): 1번만 실행하고 Clear하면 swap부터 다시 진행한다.
+이때 temp를 지우면 병합되지 않은 채 swap 완료로 처리되므로 2번은 실행하지 않는다.
+
 > `{base_path}`는 `{domain_path}{save_path}/{table_name}` 형식.
 
 ---
@@ -389,6 +431,8 @@ ORDER BY update_time DESC;
 - Grid View에서 테이블 그룹별 성공/실패/skip 확인
 - `compare_file_stats_task` 로그: 병합 전후 파일 수·크기와 감소율
 - 월별 `swap_refresh_task`: `[0]`, `[1]`, ... 날짜별 인스턴스 개별 확인
+- `Small-File-Merge-Monthly-Parallel`: 테이블별 태스크는 `table_group`의 각 태스크에서 테이블명으로, `swap_refresh_task`는
+  `{테이블명} {날짜}`로 표시된다
 - before count 태스크가 skipped면 해당 날짜/월 데이터 없음
 
 ### 9.3 알람
@@ -403,7 +447,8 @@ ORDER BY update_time DESC;
 | 항목 | 내용 |
 |---|---|
 | 일별/월별 동시 실행 금지 | temp/backup 경로가 테이블명 기준으로 공유되므로, 같은 테이블의 일별 DAG가 도는 시간대(02:00~)에 월별 DAG를 트리거하지 않는다 |
+| 월별 DAG 동시 실행 금지 | `Small-File-Merge-Monthly`와 `Small-File-Merge-Monthly-Parallel`은 Variable과 temp/backup 경로가 같으므로 함께 실행하지 않는다 |
 | 중복 등록 금지 | 같은 `table_id`를 여러 Variable에 등록하지 않는다. Variable 수정 시 전체 목록 교차 확인 |
 | backup 정리 | backup 경로는 자동 정리되지 않는다. 같은 날짜를 다시 병합하려면 기존 backup을 확인 후 정리해야 한다 |
-| `DOMAIN_PATH_MAP` 동기화 | `merge_daily_dag.py`와 `merge_monthly_dag.py` 두 파일 모두 수정 |
+| `DOMAIN_PATH_MAP` 동기화 | `merge_daily_dag.py`, `merge_monthly_dag.py`, `merge_monthly_parallel_dag.py` 세 파일 모두 수정 |
 | `common/` 모듈 | 공통 wrapper는 수정하지 않는다 |
