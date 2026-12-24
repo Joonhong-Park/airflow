@@ -110,6 +110,14 @@ def load_refresh_flags_task():
     return result
 
 
+@task(retries=retry_count, retry_delay=timedelta(seconds=retry_delay_seconds))
+def load_table_config_task(config_variable):
+    """실행 시점에 테이블 목록을 읽는다. 실행 중 Variable을 바꿔도 진행 중인 DAG run에는 영향이 없다."""
+    table_config_list = Variable.get(config_variable, deserialize_json=True, default=[])
+    log.info(f"병합 대상 테이블: {len(table_config_list)}개")
+    return table_config_list
+
+
 @task(
     retries=retry_count,
     retry_delay=timedelta(seconds=retry_delay_seconds),
@@ -489,7 +497,11 @@ def swap_refresh_task(cluster_list, metadata, target_date, partitions):
     backup_target_path = f"{backup_path}/{part1_column}={target_date}"
 
     # retry 시 swap이 이미 완료된 경우 refresh 단계로 바로 진행
-    temp_exists = _hdfs("-test", "-e", temp_target_path).returncode == 0
+    # -test는 경로가 없을 때와 HDFS 오류를 구분할 수 없어 -ls의 오류 메시지로 판단한다.
+    temp_check = _hdfs("-ls", "-d", temp_target_path)
+    temp_exists = temp_check.returncode == 0
+    if not temp_exists and "No such file or directory" not in temp_check.stderr:
+        raise AirflowFailException(f"temp 경로 확인 실패: {temp_target_path}: {temp_check.stderr}")
 
     if not temp_exists:
         log.info("Data Swap 이미 완료. Refresh로 넘어갑니다.")
@@ -502,6 +514,11 @@ def swap_refresh_task(cluster_list, metadata, target_date, partitions):
         try:
             _hdfs("-mv", base_target_path, backup_path, check=True)
         except subprocess.CalledProcessError as e:
+            log.warning(
+                f"이전 실행이 swap 도중 중단되어 base에 {target_date} 데이터가 없고 backup에만 있다면, "
+                f"아래 명령어로 복구한 뒤 이 태스크를 Clear하세요:\n"
+                f"  hdfs dfs -mv {backup_target_path} {base_path}"
+            )
             raise AirflowFailException(f"base→backup 이동 실패: {e.stderr}")
 
         try:
@@ -679,7 +696,7 @@ def create_monthly_parallel_dag(dag_id, config_variable, schedule):
     )
     def monthly_parallel_merge_dag():
         refresh_flags_dict = load_refresh_flags_task()
-        table_config_list = Variable.get(config_variable, deserialize_json=True, default=[])
+        table_config_list = load_table_config_task(config_variable)
 
         # 1단계: 테이블별 병합. 그룹을 매핑해야 모든 테이블이 같은 task_id를 써서 Livy 제한이 전체에 적용된다.
         date_groups = table_group.partial(refresh_flags=refresh_flags_dict).expand(table_config=table_config_list)
