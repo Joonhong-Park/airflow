@@ -436,7 +436,11 @@ def swap_refresh_task(cluster_list, metadata, target_date, partitions):
     backup_target_path = f"{backup_path}/{part1_column}={target_date}"
 
     # retry 시 swap이 이미 완료된 경우 refresh 단계로 바로 진행
-    temp_exists = _hdfs("-test", "-e", temp_target_path).returncode == 0
+    # -test는 경로가 없을 때와 HDFS 오류를 구분할 수 없어 -ls의 오류 메시지로 판단한다.
+    temp_check = _hdfs("-ls", "-d", temp_target_path)
+    temp_exists = temp_check.returncode == 0
+    if not temp_exists and "No such file or directory" not in temp_check.stderr:
+        raise AirflowFailException(f"temp 경로 확인 실패: {temp_target_path}: {temp_check.stderr}")
 
     if not temp_exists:
         log.info("Data Swap 이미 완료. Refresh로 넘어갑니다.")
@@ -449,6 +453,11 @@ def swap_refresh_task(cluster_list, metadata, target_date, partitions):
         try:
             _hdfs("-mv", base_target_path, backup_path, check=True)
         except subprocess.CalledProcessError as e:
+            log.warning(
+                f"이전 실행이 swap 도중 중단되어 base에 {target_date} 데이터가 없고 backup에만 있다면, "
+                f"아래 명령어로 복구한 뒤 이 태스크를 Clear하세요:\n"
+                f"  hdfs dfs -mv {backup_target_path} {base_path}"
+            )
             raise AirflowFailException(f"base→backup 이동 실패: {e.stderr}")
 
         try:
