@@ -305,14 +305,12 @@ def livy_task(metadata):
         "--start-date", metadata["start_date"],
         "--end-date", metadata["end_date"],
         "--partition-cols", ",".join(metadata["partition_cols"]),
-        "--compression", metadata["compression"]
+        "--compression", metadata["compression"],
+        "--skip-timestamp-shift", "true" if metadata["skip_timestamp_shift"] else "false"
     ]
 
     if sort_columns:
         spark_args.extend(["--sort-columns", sort_columns])
-
-    if metadata["skip_timestamp_shift"]:
-        spark_args.append("--skip-timestamp-shift")
 
     log.info(f"Livy 배치 제출 시작 | batch_name: {batch_name} | args: {spark_args}")
 

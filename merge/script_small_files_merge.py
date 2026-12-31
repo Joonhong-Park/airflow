@@ -65,7 +65,7 @@ def main():
     parser.add_argument("--partition-cols", required=True)
     parser.add_argument("--sort-columns", required=False, default=None)
     parser.add_argument("--compression", required=True, default='snappy')
-    parser.add_argument("--skip-timestamp-shift", action="store_true")
+    parser.add_argument("--skip-timestamp-shift", required=False, choices=["true", "false"], default="false")
     args = parser.parse_args()
 
     spark = SparkSession.builder.appName(f"Small-Files-Merge-{args.save_path.split('/')[-1]}").getOrCreate()
@@ -73,7 +73,7 @@ def main():
     partition_cols_list = [c.strip() for c in args.partition_cols.split(',')]
     sort_columns_list = [c.strip() for c in args.sort_columns.split(',')] if args.sort_columns else None
 
-    run_merge(spark, args.save_path, args.temp_path, args.start_date, args.end_date, partition_cols_list, sort_columns_list, args.compression, args.skip_timestamp_shift)
+    run_merge(spark, args.save_path, args.temp_path, args.start_date, args.end_date, partition_cols_list, sort_columns_list, args.compression, args.skip_timestamp_shift == "true")
     spark.stop()
 
 if __name__ == "__main__":
