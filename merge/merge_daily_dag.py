@@ -147,7 +147,8 @@ def get_metadata_task(table_config: dict, data_interval_end=None):
         "backup_path": backup_full_path,
         "target_date": target_date,
         "sort_columns": table_config.get("sort_columns"),
-        "compression": table_config.get("compression", "snappy")
+        "compression": table_config.get("compression", "snappy"),
+        "skip_timestamp_shift": table_config.get("skip_timestamp_shift") is True
     }
 
     log.info(f"작업에 사용될 metadata: {metadata}")
@@ -258,7 +259,8 @@ def livy_task(metadata):
         "--start-date", metadata["target_date"],
         "--end-date", metadata["target_date"],
         "--partition-cols", ",".join(metadata["partition_cols"]),
-        "--compression", metadata["compression"]
+        "--compression", metadata["compression"],
+        "--skip-timestamp-shift", "true" if metadata["skip_timestamp_shift"] else "false"
     ]
 
     if sort_columns:
