@@ -147,7 +147,8 @@ def get_metadata_task(table_config: dict, data_interval_end=None):
         "backup_path": backup_full_path,
         "target_date": target_date,
         "sort_columns": table_config.get("sort_columns"),
-        "compression": table_config.get("compression", "snappy")
+        "compression": table_config.get("compression", "snappy"),
+        "skip_timestamp_shift": table_config.get("skip_timestamp_shift") is True
     }
 
     log.info(f"작업에 사용될 metadata: {metadata}")
@@ -263,6 +264,9 @@ def livy_task(metadata):
 
     if sort_columns:
         spark_args.extend(["--sort-columns", sort_columns])
+
+    if metadata["skip_timestamp_shift"]:
+        spark_args.append("--skip-timestamp-shift")
 
     log.info(f"Livy 배치 제출 시작 | batch_name: {batch_name} | args: {spark_args}")
 

@@ -6,7 +6,7 @@ from pyspark.sql.types import TimestampType
 
 log = logging.getLogger(__name__)
 
-def run_merge(spark, save_path, temp_path, start_date, end_date, partition_cols, sort_columns, compression):
+def run_merge(spark, save_path, temp_path, start_date, end_date, partition_cols, sort_columns, compression, skip_timestamp_shift):
     part1_column = partition_cols[0]
     load_path = ""
 
@@ -25,7 +25,7 @@ def run_merge(spark, save_path, temp_path, start_date, end_date, partition_cols,
         timestamp_columns = [field.name for field in df_with_filepath.schema.fields if isinstance(field.dataType, TimestampType)]
 
         transformed_df = df_with_filepath
-        if timestamp_columns:
+        if timestamp_columns and not skip_timestamp_shift:
             for ts_col in timestamp_columns:
                 transformed_df = transformed_df.withColumn(
                     ts_col,
@@ -65,6 +65,7 @@ def main():
     parser.add_argument("--partition-cols", required=True)
     parser.add_argument("--sort-columns", required=False, default=None)
     parser.add_argument("--compression", required=True, default='snappy')
+    parser.add_argument("--skip-timestamp-shift", action="store_true")
     args = parser.parse_args()
 
     spark = SparkSession.builder.appName(f"Small-Files-Merge-{args.save_path.split('/')[-1]}").getOrCreate()
@@ -72,7 +73,7 @@ def main():
     partition_cols_list = [c.strip() for c in args.partition_cols.split(',')]
     sort_columns_list = [c.strip() for c in args.sort_columns.split(',')] if args.sort_columns else None
 
-    run_merge(spark, args.save_path, args.temp_path, args.start_date, args.end_date, partition_cols_list, sort_columns_list, args.compression)
+    run_merge(spark, args.save_path, args.temp_path, args.start_date, args.end_date, partition_cols_list, sort_columns_list, args.compression, args.skip_timestamp_shift)
     spark.stop()
 
 if __name__ == "__main__":
