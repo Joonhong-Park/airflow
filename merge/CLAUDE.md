@@ -32,7 +32,7 @@
 | `count_retries` / `count_retry_sleep_seconds` | `3` / `30` | 클러스터별 after count 재시도·간격 |
 | `livy_register_wait_seconds` | `5` | Livy 배치 제출 후 등록 대기 |
 
-`merge_monthly_parallel_dag.py`에만 있는 상수: `livy_max_active`(5), `swap_max_active`(20), `table_label`(매핑 태스크 표시 이름).
+`merge_monthly_parallel_dag.py`에만 있는 상수: `livy_max_active`(5), `swap_max_active`(20), `map_label_template`(매핑 태스크 표시 이름).
 
 모듈 헬퍼(세 파일 동일): `_hdfs(*args, check=False)`(hdfs dfs 실행), `_hdfs_count(path)`(`-count` 결과 파싱,
 실패 시 빈 dict), `_partition_spec(dict)`(Impala partition spec 문자열). HDFS 호출은 이 헬퍼를 통해서 한다.
@@ -74,7 +74,8 @@ load_refresh_flags_task, load_table_config_task
 - 매핑된 그룹 안에서는 다시 매핑할 수 없으므로 `swap_refresh_task`는 그룹 밖에 둔다.
 - `load_table_config_task`: 테이블 목록 Variable을 실행 시점에 읽는다 (daily/monthly는 파싱 시점).
 - `collect_swap_targets_task`: `trigger_rule="none_failed"`. 테이블이 하나라도 실패하면 실행되지 않고, skip된 테이블은 제외한다.
-- `map_index_template`이 `op_kwargs`를 읽으므로 그룹 안의 태스크에는 `table_config`, `metadata`를 키워드 인자로 넘긴다.
+- 매핑 태스크의 표시 이름은 태스크 맨 앞에서 `_set_map_label()`로 지정한다. `map_index_template`에서 `task.op_kwargs`를 읽으면
+  위치 인자로 호출했을 때 이름을 만들다가 태스크가 실패하므로 쓰지 않는다.
 
 - `get_metadata_task`: `table_meta`에서 `db_name, table_name, save_path, partitions, domain` 조회 후 경로·날짜 계산.
   `data_interval_end=None` 기본값이 있어야 context 주입이 동작한다.

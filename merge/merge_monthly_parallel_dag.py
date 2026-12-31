@@ -9,7 +9,7 @@ from datetime import timedelta
 import pendulum
 from airflow.exceptions import AirflowException, AirflowFailException, AirflowSkipException
 from airflow.providers.http.hooks.http import HttpHook
-from airflow.sdk import Variable, WeightRule, dag, task, task_group
+from airflow.sdk import Variable, WeightRule, dag, get_current_context, task, task_group
 from livy import SessionState
 from requests import Session
 
@@ -56,8 +56,12 @@ livy_register_wait_seconds = 5
 livy_max_active = 5
 swap_max_active = 20
 
-# Airflow UI에서 map index 대신 표시할 이름
-table_label = "{{ task.op_kwargs['metadata']['table_name'] }}"
+# Airflow UI에서 map index 대신 표시할 이름. 태스크 안에서 _set_map_label()로 지정하고, 없으면 map index를 표시한다.
+map_label_template = "{{ map_label | default(ti.map_index) }}"
+
+
+def _set_map_label(label):
+    get_current_context()["map_label"] = label
 
 
 def _hdfs(*args, check=False):
@@ -121,10 +125,11 @@ def load_table_config_task(config_variable):
 @task(
     retries=retry_count,
     retry_delay=timedelta(seconds=retry_delay_seconds),
-    map_index_template="table_{{ task.op_kwargs['table_config']['table_id'] }}",
+    map_index_template=map_label_template,
 )
 def get_metadata_task(table_config: dict, data_interval_end=None):
     table_id = table_config["table_id"]
+    _set_map_label(f"table_{table_id}")
 
     query = f"""select db_name, table_name, save_path, partitions, domain
     from table_meta where table_id = {table_id}"""
@@ -180,9 +185,11 @@ def get_metadata_task(table_config: dict, data_interval_end=None):
 @task(
     retries=retry_count,
     retry_delay=timedelta(seconds=retry_delay_seconds),
-    map_index_template=table_label,
+    map_index_template=map_label_template,
 )
 def impala_health_check_task(metadata, refresh_flags):
+    _set_map_label(metadata["table_name"])
+
     db_name = metadata["db_name"]
     table_name = metadata["table_name"]
 
@@ -221,9 +228,11 @@ def impala_health_check_task(metadata, refresh_flags):
 @task(
     retries=retry_count,
     retry_delay=timedelta(seconds=retry_delay_seconds),
-    map_index_template=table_label,
+    map_index_template=map_label_template,
 )
 def log_before_count_task(metadata, cluster_list):
+    _set_map_label(metadata["table_name"])
+
     table_id = metadata["table_id"]
     db_name = metadata["db_name"]
     table_name = metadata["table_name"]
@@ -280,9 +289,11 @@ def log_before_count_task(metadata, cluster_list):
     retries=retry_count,
     retry_delay=timedelta(seconds=retry_delay_seconds),
     max_active_tis_per_dagrun=livy_max_active,
-    map_index_template=table_label,
+    map_index_template=map_label_template,
 )
 def livy_task(metadata):
+    _set_map_label(metadata["table_name"])
+
     table_name = metadata["table_name"]
     sort_columns = metadata.get("sort_columns")
     job_execution_time = pendulum.now("Asia/Seoul").strftime("%Y%m%d_%H%M%S")
@@ -354,9 +365,11 @@ def livy_task(metadata):
 @task(
     retries=retry_count,
     retry_delay=timedelta(seconds=retry_delay_seconds),
-    map_index_template=table_label,
+    map_index_template=map_label_template,
 )
 def compare_file_stats_task(metadata):
+    _set_map_label(metadata["table_name"])
+
     save_path = metadata["save_path"]
     temp_path = metadata["temp_path"]
     part1_column = metadata["partition_cols"][0]
@@ -420,9 +433,11 @@ def compare_file_stats_task(metadata):
 @task(
     retries=retry_count,
     retry_delay=timedelta(seconds=retry_delay_seconds),
-    map_index_template=table_label,
+    map_index_template=map_label_template,
 )
 def get_partitions_task(metadata, cluster_list):
+    _set_map_label(metadata["table_name"])
+
     part1_column = metadata["partition_cols"][0]
     manifest_path = f"{metadata['temp_path']}/manifest/*.json"
 
@@ -475,9 +490,11 @@ def collect_swap_targets_task(date_groups_by_table):
 
 @task(
     max_active_tis_per_dagrun=swap_max_active,
-    map_index_template=table_label + " {{ task.op_kwargs['target_date'] }}",
+    map_index_template=map_label_template,
 )
 def swap_refresh_task(cluster_list, metadata, target_date, partitions):
+    _set_map_label(f"{metadata['table_name']} {target_date}")
+
     base_path = metadata["save_path"]
     temp_path = metadata["temp_path"]
     backup_path = metadata["backup_path"]
@@ -666,13 +683,12 @@ def swap_refresh_task(cluster_list, metadata, target_date, partitions):
 
 @task_group
 def table_group(table_config, refresh_flags):
-    # map_index_template이 op_kwargs를 읽으므로 table_config, metadata는 키워드 인자로 넘긴다.
-    metadata = get_metadata_task(table_config=table_config)
-    cluster_list = impala_health_check_task(metadata=metadata, refresh_flags=refresh_flags)
-    log_before = log_before_count_task(metadata=metadata, cluster_list=cluster_list)
-    livy_job = livy_task(metadata=metadata)
-    compare_file_stats = compare_file_stats_task(metadata=metadata)
-    date_groups = get_partitions_task(metadata=metadata, cluster_list=cluster_list)
+    metadata = get_metadata_task(table_config)
+    cluster_list = impala_health_check_task(metadata, refresh_flags)
+    log_before = log_before_count_task(metadata, cluster_list)
+    livy_job = livy_task(metadata)
+    compare_file_stats = compare_file_stats_task(metadata)
+    date_groups = get_partitions_task(metadata, cluster_list)
 
     cluster_list >> log_before >> livy_job >> compare_file_stats >> date_groups
 
