@@ -4,6 +4,8 @@ from pyspark.sql import SparkSession
 from pyspark.sql.functions import col, input_file_name, expr, when
 from pyspark.sql.types import TimestampType
 
+log = logging.getLogger(__name__)
+
 def run_merge(spark, save_path, temp_path, start_date, end_date, partition_cols, sort_columns, compression):
     part1_column = partition_cols[0]
     load_path = ""
@@ -41,14 +43,14 @@ def run_merge(spark, save_path, temp_path, start_date, end_date, partition_cols,
         final_df = spark.sql(f"SELECT /*+ REBALANCE({', '.join(partition_cols)}) */ * FROM source_data")
 
         if sort_columns:
-            final_df = final_df.sortWithinPartitions(*sort_columns)
+            final_df = final_df.sortWithinPartitions(*partition_cols, *sort_columns)
 
         final_df.write.partitionBy(*partition_cols).mode("overwrite").option("compression", compression).parquet(temp_path)
 
-        partitions_df = final_df.select(*partitions_cols).distinct()
+        partitions_df = final_df.select(*partition_cols).distinct()
         manifest_path = f"{temp_path}/manifest"
 
-        partitions_df.repartition(1).sort(*partition_cols).write,mode("overwrite").join(manifest_path)
+        partitions_df.repartition(1).sort(*partition_cols).write.mode("overwrite").json(manifest_path)
 
     except Exception as e:
         log.error(e)
@@ -61,7 +63,7 @@ def main():
     parser.add_argument("--start-date", required=True)
     parser.add_argument("--end-date", required=True)
     parser.add_argument("--partition-cols", required=True)
-    parser.add_argument("--sort-columns", required=True, default=None)
+    parser.add_argument("--sort-columns", required=False, default=None)
     parser.add_argument("--compression", required=True, default='snappy')
     args = parser.parse_args()
 
@@ -70,7 +72,7 @@ def main():
     partition_cols_list = [c.strip() for c in args.partition_cols.split(',')]
     sort_columns_list = [c.strip() for c in args.sort_columns.split(',')] if args.sort_columns else None
 
-    run_merge(spark, args.temp_path, args.start_date, args.end_date, partition_cols_list, sort_columns_list, args.compression)
+    run_merge(spark, args.save_path, args.temp_path, args.start_date, args.end_date, partition_cols_list, sort_columns_list, args.compression)
     spark.stop()
 
 if __name__ == "__main__":
